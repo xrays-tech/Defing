@@ -424,6 +424,201 @@ fn project_delete_removes_everything() {
     assert!(s.get_structure(&pid).unwrap().is_none());
 }
 
+/// 给项目发布一次结构（产生 v1 版本记录 + 快照），用于证明删除操作未误伤版本子树。
+fn publish_structure_v1(s: &mut StateMachine, pid: &ProjectId) {
+    s.apply(
+        &Command::StructureDraftSet {
+            project: pid.clone(),
+            base_version: 1,
+            groups: redis_structure(),
+            operator: String::new(),
+        },
+        2,
+    )
+    .unwrap();
+    s.apply(
+        &Command::PublishStructure {
+            project: pid.clone(),
+            comment: "init".into(),
+            request_id: "s1".into(),
+            operator: String::new(),
+            ts: 0,
+            policy: PublishPolicy::Block,
+        },
+        3,
+    )
+    .unwrap();
+}
+
+/// 回归：删除项目 `gpu` 不得波及其它以 `gpu` 为前缀的项目（历史 bug：gpu-old/gpu2 被连带删除）。
+#[test]
+fn project_delete_is_prefix_isolated() {
+    let mut s = sm();
+    for name in ["gpu", "gpu-old", "gpu2"] {
+        s.apply(
+            &Command::ProjectCreate {
+                name: name.into(),
+                operator: String::new(),
+                ts: 0,
+                clone_from: None,
+            },
+            1,
+        )
+        .unwrap();
+    }
+    // 双方都发布一次结构：被删侧要证明版本子树被清，存活侧要证明版本记录未被误删
+    for name in ["gpu", "gpu-old"] {
+        publish_structure_v1(&mut s, &ProjectId(name.into()));
+    }
+
+    let gpu = ProjectId("gpu".into());
+    s.apply(
+        &Command::ProjectDelete {
+            id: gpu.clone(),
+            operator: String::new(),
+        },
+        10,
+    )
+    .unwrap();
+
+    // 被删项目：记录/结构/分支全清，且键空间无任何残留（防半吊子修复）
+    assert!(s.get_project(&gpu).unwrap().is_none());
+    assert!(s.get_structure(&gpu).unwrap().is_none());
+    assert!(s.list_branches(&gpu).unwrap().is_empty());
+    let all = s.dump_all().unwrap();
+    assert!(
+        !all.iter().any(|(k, _)| k.as_slice() == b"p/gpu"),
+        "删除后根键 p/gpu 仍残留"
+    );
+    assert!(
+        !all.iter().any(|(k, _)| k.starts_with(b"p/gpu/")),
+        "删除后子树键 p/gpu/ 仍残留"
+    );
+
+    // 兄弟项目：项目记录/结构/分支/版本记录全部存活
+    let gpu_old = ProjectId("gpu-old".into());
+    assert!(s.get_project(&gpu_old).unwrap().is_some(), "gpu-old 被误删");
+    assert!(
+        s.get_structure(&gpu_old).unwrap().is_some(),
+        "gpu-old 结构被误删"
+    );
+    assert_eq!(s.list_branches(&gpu_old).unwrap().len(), 3);
+    let dev = BranchName("dev".into());
+    assert_eq!(
+        s.get_branch_state(&gpu_old, &dev)
+            .unwrap()
+            .unwrap()
+            .active_version,
+        1,
+        "gpu-old 分支状态被误删"
+    );
+    assert_eq!(
+        s.version_history(&gpu_old, &dev).unwrap().len(),
+        1,
+        "gpu-old 版本记录被误删"
+    );
+    assert!(s.get_project(&ProjectId("gpu2".into())).unwrap().is_some());
+
+    let ids: Vec<String> = s
+        .list_projects()
+        .unwrap()
+        .into_iter()
+        .map(|p| p.id.0)
+        .collect();
+    assert_eq!(ids, vec!["gpu-old".to_string(), "gpu2".to_string()]);
+}
+
+/// 回归：删除分支 `dev` 不得波及其它以 `dev` 为前缀的分支。
+#[test]
+fn branch_delete_is_prefix_isolated() {
+    let mut s = sm();
+    s.apply(
+        &Command::ProjectCreate {
+            name: "svc".into(),
+            operator: String::new(),
+            ts: 0,
+            clone_from: None,
+        },
+        1,
+    )
+    .unwrap();
+    let pid = ProjectId("svc".into());
+    for name in ["dev2", "dev-beta"] {
+        s.apply(
+            &Command::BranchCreate {
+                project: pid.clone(),
+                name: BranchName(name.into()),
+                source: None,
+                operator: String::new(),
+                ts: 0,
+            },
+            2,
+        )
+        .unwrap();
+    }
+    s.apply(
+        &Command::BranchDelete {
+            project: pid.clone(),
+            name: BranchName("dev".into()),
+            operator: String::new(),
+        },
+        3,
+    )
+    .unwrap();
+
+    let names: Vec<String> = s
+        .list_branches(&pid)
+        .unwrap()
+        .into_iter()
+        .map(|b| b.0)
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "dev-beta".to_string(),
+            "dev2".to_string(),
+            "prod".to_string(),
+            "test".to_string()
+        ],
+        "删除 dev 波及了 dev2 / dev-beta"
+    );
+    assert!(s
+        .get_branch_state(&pid, &BranchName("dev2".into()))
+        .unwrap()
+        .is_some());
+    assert!(s
+        .get_branch_state(&pid, &BranchName("dev".into()))
+        .unwrap()
+        .is_none());
+}
+
+/// guard test（修复前已绿，非本 bug 回归证据）：不存在的项目名必须先 404，不得按其前缀误删兄弟项目。
+#[test]
+fn project_delete_unknown_name_is_not_found() {
+    let mut s = sm();
+    s.apply(
+        &Command::ProjectCreate {
+            name: "gpu".into(),
+            operator: String::new(),
+            ts: 0,
+            clone_from: None,
+        },
+        1,
+    )
+    .unwrap();
+    let err = s
+        .apply(
+            &Command::ProjectDelete {
+                id: ProjectId("gp".into()),
+                operator: String::new(),
+            },
+            2,
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::NotFound);
+    assert!(s.get_project(&ProjectId("gpu".into())).unwrap().is_some());
+}
+
 #[test]
 fn branch_delete_guards_published() {
     let mut s = sm();

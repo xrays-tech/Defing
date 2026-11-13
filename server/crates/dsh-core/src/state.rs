@@ -1459,8 +1459,10 @@ impl StateMachine {
         let project = self
             .get_project(id)?
             .ok_or_else(|| Error::not_found(format!("project {id}")))?;
-        let prefix = project_key(id);
-        for (k, _) in self.get_prefix_merged(prefix.as_bytes())? {
+        // 根键与子树分开删：`p/{id}` 是项目记录，`p/{id}/` 才是本项目子树。
+        // 裸前缀 `p/{id}` 会命中 `p/{id}-other`（历史 bug：删 gpu 连带删 gpu-old/gpu2）。
+        self.delete_pending(project_key(id).as_bytes())?;
+        for (k, _) in self.get_prefix_merged(project_prefix(id).as_bytes())? {
             self.delete_pending(&k)?;
         }
         self.delete_pending(idx_pname(&project.name).as_bytes())?;

@@ -38,6 +38,12 @@ pub const K_GA_SESSION: &str = "sess/ga/";
 pub fn project_key(id: &ProjectId) -> String {
     format!("{K_PROJECT}{}", id.as_str())
 }
+/// 项目**子树**扫描前缀：`p/{id}/`（含尾部分隔符）。
+/// 注意：`project_key` 是项目记录根键 `p/{id}`，**不可**当扫描前缀用——
+/// 裸前缀 `p/{id}` 会命中 `p/{id}-other`（历史 bug：删 gpu 连带删 gpu-old/gpu2）。
+pub fn project_prefix(id: &ProjectId) -> String {
+    format!("{}/", project_key(id))
+}
 pub fn struct_key(id: &ProjectId) -> String {
     format!("{K_PROJECT}{}{K_STRUCT}", id.as_str())
 }
@@ -87,8 +93,10 @@ pub fn gray_snap_key(id: &ProjectId, branch: &BranchName, seq: u64) -> String {
         branch.as_str()
     )
 }
+/// 分支子树扫描前缀：`p/{id}/b/{branch}/`（含尾部分隔符，理由同 `project_prefix`：
+/// 删除分支 dev 不得命中 dev2 / dev-beta）。
 pub fn branch_prefix(id: &ProjectId, branch: &BranchName) -> String {
-    format!("{K_PROJECT}{}{K_BRANCH}{}", id.as_str(), branch.as_str())
+    format!("{K_PROJECT}{}{K_BRANCH}{}/", id.as_str(), branch.as_str())
 }
 /// 共享项键：sh/{key}（扁平库，无分组）。key 已由 validator::valid_key_name 约束
 /// （1-128 位 [A-Za-z0-9._-]，无 `/` 与 HTML 特殊字符）。
@@ -151,8 +159,10 @@ mod tests {
         let id: ProjectId = "order-service".into();
         let b: BranchName = "prod".into();
         assert_eq!(project_key(&id), "p/order-service");
+        assert_eq!(project_prefix(&id), "p/order-service/");
         assert_eq!(struct_key(&id), "p/order-service/struct");
         assert_eq!(branch_state_key(&id, &b), "p/order-service/b/prod/state");
+        assert_eq!(branch_prefix(&id, &b), "p/order-service/b/prod/");
         assert_eq!(version_key(&id, &b, 12), "p/order-service/b/prod/v/12");
         assert_eq!(
             snapshot_key(&id, &b, 12),
