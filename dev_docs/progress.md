@@ -397,3 +397,35 @@
 **文档**：defing-cluster.md（C3 重写/C4 新增/两种建群方式/校验清单）、docker-compose.yml.demo 与
 deploy/docker-compose.yml（seed 主推 + 坑 C1/C2/C3/C4 全部修正）、README（集群方式一 seed）、
 research-cluster-bootstrap.md（设计 + 实施状态 + 实测修正）。
+
+## 修复：删除项目/分支的前缀隔离 ✅ 完成（全部验证通过）
+
+**现象**：Admin UI 选中项目 `gpu` 删除后，`gpu-old`、`gpu2` 等同前缀项目一并消失（分支同型：删 `dev` 连带 `dev2`）。
+
+**根因**：删除用裸前缀扫描键 —— `apply_project_delete` 以 `project_key(id)`（`p/gpu`，无尾部分隔符）调
+`get_prefix_merged`，字节前缀命中 `p/gpu-old/...`；`branch_prefix` 同样缺尾部 `/`。UI/API 均传精确 id，无选中缺陷。
+
+**修复**（canonical owner：键前缀构造 + 状态机删除）：
+- `keys.rs`：新增 `project_prefix(id)` = `p/{id}/`；`branch_prefix` 补尾部 `/`；`key_shapes` 锁定形状；
+- `state.rs::apply_project_delete`：先精确删根键 `p/{id}`，再按 `p/{id}/` 扫描删子树（根键不在 `/` 前缀内，必须显式删）；
+- 键布局、命令形状、API、Admin UI 均不变 → 无数据迁移。
+
+**测试**：`state_machine.rs` 新增 T2 项目隔离（兄弟项目结构/分支/版本记录存活 + `dump_all` 无 `p/gpu/` 残留）、
+T3 分支隔离、T4 不存在项目 404 guard；`dsh-api/tests/http_project_delete.rs` 新增 Admin UI 同链路 e2e；
+真实 Admin UI 无头 Chrome 验收：删 `gpu` 后 `gpu-old`/`gpu2` 保留，删 `dev` 后 `dev2` 保留。
+
+**验证结果（全部通过）**
+| 检查 | 结果 |
+|------|------|
+| cargo test -p dsh-core（含新增 T1-T4） | ✅ 全绿 |
+| cargo test -p dsh-api --test http_project_delete | ✅ 通过 |
+| cargo test --workspace | ✅ 47 个套件全绿（exit 0） |
+| cargo check --workspace --all-targets | ✅ exit 0 |
+| cargo fmt --all -- --check | ✅ 干净 |
+| cargo clippy --all-targets --all-features -- -D warnings | ✅ 零警告 |
+| scripts/check-contracts.sh（仓库根） | ✅ ALL CONTRACTS OK |
+| 真实 Admin UI 无头验收（删 gpu / 删 dev） | ✅ 7 项断言 ALL PASS |
+
+**运维注意**：① 混合版本集群对同一条删除命令的 apply 结果不同且无状态哈希校验 → **先全集群升级，再删除同前缀名字**；
+② 历史误删不可自动恢复，重建同名项目前须恢复/清理孤儿 `adm/pa`、`tok` 记录（旧凭据否则可复活）。
+详见计划 `dev_docs/aegis/plans/2026-11-13-project-delete-prefix-isolation.md` 与 deployment-guide §10/§11。
