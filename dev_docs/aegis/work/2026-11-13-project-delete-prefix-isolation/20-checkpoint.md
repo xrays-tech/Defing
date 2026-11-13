@@ -54,3 +54,36 @@
 
 - `git add` 源码/测试/文档（不含 `.gitignore` 既存改动、不含 `.tmp/` 产物）→ 单个 fix commit；
 - 不 push（待用户确认发布动作）。
+
+## 生产更新记录（2026-11-13，systemd 单进程）
+
+**生产档案**：`ru_deployer/docs/defing-systemd.md` —— 172.16.39.47，`defing.service`（单进程、单 Raft voter，node_id 2），
+二进制 `/opt/defing/defing`，数据 `/var/lib/defing/dsh.redb`，备份 `/var/backups/defing/`。
+
+**更新策略（最小外科，不整树升级）**：生产运行时为 `061c91d`（9/1 构建），与 main HEAD 相差 78 个提交
+（含 openraft 0.10 / 快照 v2 演进），直接上 HEAD 需迁移评估 → 以 `061c91d` 为基座只回移本修复：
+- 本地 worktree 分支 `prod/fix-delprefix-20261113`，提交 `277fbb2`（仅 keys.rs/state.rs 两处 hunk，+15/-3）
+- 构建：`scripts/build-linux-x86.sh`（cargo-zigbuild，x86_64-unknown-linux-gnu），产物
+  `.tmp/prod-patch/bin/defing-linux-x86_64`，sha256 `6cca523816aafd5a0758411e568689400a1e8f3720f18613ace1976e72609618`
+- glibc 最高符号 GLIBC_2.30（生产 Ubuntu 24.04 / glibc 2.39 兼容）
+
+**上线前本机验证（同一 sha256 工件）**：
+- 修复行为（dev-single 新数据）：删 `gpu` 后 `gpu-old`/`gpu2` 存活；删 `dev` 后 `dev2` 存活
+- 生产备份数据副本（20261113T033007Z）：集群参数启动成功，`readyz` = `Leader`，`healthz.build.commit=277fbb2`
+
+**生产变更步骤与结果**：
+1. 热备份：`systemctl start defing-backup.service` → `/var/backups/defing/20261113T084821Z`（verify OK）
+2. 旧二进制备份：`/opt/defing/defing.bak-20261113T084822Z`（sha256 `d06518ed…`）
+3. 上传 → `/opt/defing/defing.new`，sha256 与本地一致（`6cca5238…`）、`--version` = defing 0.1.0
+4. `mv` + `systemctl restart defing`；轮询 `readyz` 至 `state=Leader`，`journalctl -p warning` 无条目
+5. 更新后核对：`healthz/readyz` commit=`277fbb2`；项目清单与更新前一致（10 个项目，无增减）；
+   members 仍为单 voter `{2}`；公网 `https://defing.do.top/{healthz,readyz}` 均返回 `277fbb2`/Leader
+6. 更新后备份复验：`/var/backups/defing/20261113T084855Z`（verify OK，1524 rows）
+
+**回滚路径**：`cp -a /opt/defing/defing.bak-20261113T084822Z /opt/defing/defing && systemctl restart defing`；
+数据回滚用 `/var/backups/defing/20261113T084821Z/dsh.redb`（仅在数据损坏时）。
+
+**未做**：未在生产写入任何测试项目（修复行为由同 sha256 工件在本机端到端验证）；生产未做
+「创建 gpu/gpu-old 后删除」的实弹烟测（如需可另行执行并清理）。
+
+**清理**：本机生产数据副本（`.tmp/proddata`、`.tmp/prodrun`）已删除；保留工件与回移 patch 供复核。
