@@ -71,7 +71,10 @@ fn render_env(tree: &BTreeMap<String, BTreeMap<String, serde_json::Value>>) -> S
 fn env_value(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::String(s) => {
-            if s.is_empty() || s.contains([' ', '#', '"', '\\', '\n', '\r']) {
+            if s.is_empty()
+                || s.trim() != s
+                || s.contains([' ', '#', '"', '\'', '\\', '\n', '\r', '\t'])
+            {
                 format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
             } else {
                 s.clone()
@@ -208,6 +211,31 @@ mod tests {
         assert!(out.contains("GREETING=\"hello world\""), "{out}");
         assert!(out.contains("FLAG=\"a#b\""), "{out}");
         assert!(out.contains("TAGS=x,y"), "{out}");
+    }
+
+    #[test]
+    fn env_export_roundtrips_through_import_parser() {
+        let cases = [
+            "'hero'", "'", "\t", " a ", "a\tb", "a\rb", "a\nb", "a\\b", "a\"b", "", "a=b", "x,y",
+            "\u{a0}a",
+        ];
+        let mut group = BTreeMap::new();
+        for (i, v) in cases.iter().enumerate() {
+            group.insert(format!("K{i}"), Value::String((*v).to_string()));
+        }
+        let groups = BTreeMap::from([("app".to_string(), group)]);
+        let rendered = Renderer.render(&groups, Format::Env).unwrap();
+        let parsed = dsh_core::env_import::parse_env(&rendered)
+            .unwrap_or_else(|e| panic!("exported env must parse: {e:?}\n{rendered}"));
+        let parsed_values = &parsed.values["default"];
+        for (i, v) in cases.iter().enumerate() {
+            let key = format!("K{i}");
+            assert_eq!(
+                parsed_values[&key],
+                Value::String((*v).to_string()),
+                "value {v:?} lost in export/import roundtrip; env=\n{rendered}"
+            );
+        }
     }
 
     #[test]

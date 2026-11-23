@@ -64,6 +64,7 @@ const S = {
   pubStruct: null,            // {version, groups} 最近拉取的已发布结构（值新增级联首选源 + 无草稿时的基线）
   defs: { src: 'none', groups: [] }, // 值新增选择器数据源：①已发布 > ②结构草稿 > ③自由输入回退
   branchValues: null,   // { project, byName: {branch: {draft, active, active_version}}, errors: [] } —— 填充浮层数据缓存（会话内）
+  draftText: {},        // 'g/k' → 多行 textarea 原始值：innerHTML 会丢首个 LF/归一化 CR，渲染后 JS 赋值
 };
 
 /* ---------------- 请求层 ---------------- */
@@ -77,10 +78,12 @@ async function j(method, url, body) {
   const r = await fetch(url, { method, headers: authHeaders(), body: body === undefined ? undefined : JSON.stringify(body) });
   if (r.status === 401 && !url.endsWith('/login')) sessionExpired();
   if (!r.ok) {
-    let detail = '';
-    try { detail = (await r.json()).message || ''; } catch (_) { /* 非 JSON 错误体 */ }
+    let errBody = null;
+    try { errBody = await r.json(); } catch (_) { /* 非 JSON 错误体 */ }
+    const detail = (errBody && errBody.message) || '';
     const e = new Error('HTTP ' + r.status + (detail ? ' ' + detail : ''));
     e.status = r.status;
+    e.detail = errBody ? errBody.detail : undefined; // 行级错误（422 detail.errors）等明细
     e.expired = r.status === 401 && !url.endsWith('/login');
     throw e;
   }
@@ -167,7 +170,8 @@ function initTheme() {
 }
 
 /* ---------------- 弹窗（确认 / 输入） ---------------- */
-let modalCb = null, modalCancelCb = null;
+let modalCb = null, modalCancelCb = null, modalLock = false;
+let modalSeq = 0, modalBusy = false;
 function openModal(o) {
   closeFillPop(); // fill-from-branch：打开模态前先关闭填充浮层
   $('modal-title').textContent = o.title || '确认';
@@ -191,18 +195,49 @@ function openModal(o) {
       .map((op) => `<option value="${esc(op.value)}">${esc(op.label)}</option>`)
       .join('');
   } else sField.classList.add('hidden');
+  // 可选文件字段（新建项目 .env 导入）；每次打开重置，避免上次选择/禁用态残留
+  const fField = $('modal-file-field'), fInput = $('modal-file');
+  const fLabel = $('modal-file-label'), fHint = $('modal-file-hint');
+  if (o.file) {
+    fField.classList.remove('hidden');
+    fLabel.textContent = o.file.label || '选择文件';
+    fInput.accept = o.file.accept || '';
+    fInput.value = '';
+    fHint.dataset.base = o.file.hint || '';
+    fHint.textContent = fHint.dataset.base;
+  } else {
+    fField.classList.add('hidden');
+    fInput.value = '';
+    fInput.accept = '';
+    fHint.dataset.base = '';
+    fHint.textContent = '';
+  }
+  sSel.disabled = false; // 互斥用「清空」而非 disable（重开/取消选择时不会残留禁用态）
+  const merr = $('modal-err');
+  merr.classList.add('hidden');
+  merr.textContent = '';
   const ok = $('modal-ok');
   ok.textContent = o.okText || '确定';
   ok.className = 'btn ' + (o.danger ? 'danger' : 'primary');
   modalCb = o.onOk || null;
   modalCancelCb = o.onCancel || null;
+  modalLock = !!o.lockOnOk; // 锁定提交：失败保持弹窗打开（错误写 #modal-err）
+  modalSeq++;               // 新弹窗序号：异步提交返回后若序号变了就不再操作弹窗
+  modalBusy = false;
+  ok.disabled = false;
+  ok.removeAttribute('data-busy');
+  $('modal-cancel').disabled = false;
   $('modal-overlay').classList.remove('hidden');
   if (o.input) input.focus(); else ok.focus();
 }
 function closeModal(committed) {
+  if (!committed && modalBusy) return; // 提交中禁止 Esc/遮罩/取消关闭（避免请求返回后误关新弹窗）
   $('modal-overlay').classList.add('hidden');
   const cc = modalCancelCb;
   modalCb = null; modalCancelCb = null;
+  modalLock = false;
+  modalBusy = false;
+  $('modal-cancel').disabled = false;
   if (!committed && cc) cc(); // 取消 / Esc / 点遮罩 → 回滚类回调（如恢复组名）
 }
 
@@ -441,19 +476,69 @@ actions.newProjectModal = function () {
       label: '从现有项目克隆结构（可选）',
       options: [{ value: '', label: '不克隆（空结构）' }, ...sources],
     } : null,
+    file: {
+      label: '从 .env 导入结构与值（可选）',
+      hint: '仅支持 KEY=VALUE 文本；键原样导入 default 组、全部为 string、值三支相同并发布 v1；值按明文存储；选择文件后不使用克隆',
+      accept: '.env,text/plain',
+    },
+    lockOnOk: true, // 导入失败（行级错误/重名/读文件失败）保持弹窗打开，可改文件重试
     okText: '创建',
     onOk: async (r) => {
       const name = ((typeof r === 'string' ? r : (r && r.value) || '') || '').trim();
       const cloneFrom = (typeof r === 'string' ? '' : ((r && r.select) || ''));
-      if (!name) { toast('请输入项目名', 'err'); return; }
-      try {
-        const body = { name };
-        if (cloneFrom) body.clone_from = cloneFrom;
-        const resp = await j('POST', '/api/v1/projects', body);
-        toast(cloneFrom ? `项目已创建（结构克隆自 ${cloneFrom}）` : '项目已创建');
-        S.project = (resp && resp.id) || name;
+      const file = (typeof r === 'string' ? null : (r && r.file)) || null;
+      if (!name) throw new Error('请输入项目名');
+
+      if (file) {
+        if (file.size > 256 * 1024) throw new Error('.env 文件不能超过 256KiB');
+        let envContent;
+        try {
+          const buf = await file.arrayBuffer();
+          envContent = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+        } catch (_) {
+          throw new Error('无法读取所选文件或文件不是有效 UTF-8，请重新选择');
+        }
+        let resp;
+        try {
+          resp = await j('POST', '/api/v1/project-imports/env', {
+            name, env_content: envContent, env_filename: file.name,
+          });
+        } catch (e) {
+          if (e.status === 409) throw new Error('项目已存在：导入仅支持新建，请先删除同名项目');
+          const errs = e.detail && Array.isArray(e.detail.errors) ? e.detail.errors : null;
+          if (errs && errs.length) {
+            const shown = errs.slice(0, 5).map((x) => `第 ${x.line} 行 ${x.message}`).join('；');
+            const total = errs.length >= 50 ? '≥50' : String(errs.length);
+            throw new Error(`导入失败：${shown}${errs.length > 5 ? `；…（共 ${total} 处）` : ''}`);
+          }
+          throw e;
+        }
+        S.project = resp.id;
+        S.branch = '';
+        S.pubStruct = null;
         await loadProjects();
-      } catch (e) { toast(e.message, 'err'); }
+        setPane('structure');
+        const branches = (resp.branches || []).join('/');
+        toast(`项目已创建：从 ${file.name} 导入 ${resp.imported_items} 项（${branches} 已发布 v1）`);
+        if (resp.warning_count > 0) {
+          const w = (resp.warnings && resp.warnings[0] && resp.warnings[0].message) || '重复键以后者为准';
+          toast(`${resp.warning_count} 条告警：${w}${resp.warning_count > 1 ? ' 等' : ''}`, 'warn');
+        }
+        return;
+      }
+
+      const body = { name };
+      if (cloneFrom) body.clone_from = cloneFrom;
+      let resp;
+      try {
+        resp = await j('POST', '/api/v1/projects', body);
+      } catch (e) {
+        if (e.status === 409) throw new Error(`项目已存在：${name}`);
+        throw e;
+      }
+      toast(cloneFrom ? `项目已创建（结构克隆自 ${cloneFrom}）` : '项目已创建');
+      S.project = (resp && resp.id) || name;
+      await loadProjects();
     },
   });
 };
@@ -887,6 +972,7 @@ function renderDraftEditor(b) {
   // 现有草稿值索引（保存时空值 = 删除该草稿值）
   S.draftValKeys = {};
   for (const g of Object.keys(b.draft || {})) for (const k of Object.keys(b.draft[g] || {})) S.draftValKeys[g + '/' + k] = true;
+  S.draftText = {};
   // 重渲染后视为已同步：清未保存标记，刷新「N 项草稿未发布」计数
   S.draftDirty = false;
   updateDraftStatus();
@@ -919,6 +1005,11 @@ function renderDraftEditor(b) {
       <div class="grows">${rows}</div>
     </div>`;
   }).join('');
+  // textarea 内容不能走 innerHTML：HTML 解析会丢掉紧跟 <textarea> 的首个 LF，并把 CR/CRLF 归一化。
+  // 多行 PEM/证书/纯空白值与 D14 的保真承诺都依赖这些字符，故渲染后用 JS 赋值。
+  for (const ta of $$('#draft-groups textarea[data-text-key]')) {
+    ta.value = S.draftText[ta.dataset.textKey] ?? '';
+  }
 }
 
 // 结构驱动行：it = 结构定义（key/type/required/secret/description），
@@ -934,7 +1025,9 @@ function draftStructRowHtml(g, it, v, av, hasActive) {
   } else if (type === 'int' || type === 'float') {
     ctl = `<input type="number" step="${type === 'float' ? 'any' : '1'}" class="in mono draft-in" ${common} data-ty="${esc(type)}" value="${esc(val ? (type === 'int' ? val.int_value ?? '' : val.float_value ?? '') : '')}">`;
   } else if (type === 'json') {
-    ctl = `<textarea class="in mono draft-in" rows="3" ${common} data-ty="json" spellcheck="false">${esc(val ? val.json_value ?? '' : '')}</textarea>`;
+    const jv = val ? (val.json_value ?? '') : '';
+    S.draftText[g.name + '/' + it.key] = jv;
+    ctl = `<textarea class="in mono draft-in" rows="3" ${common} data-text-key="${esc(g.name + '/' + it.key)}" data-ty="json" spellcheck="false"></textarea>`;
   } else if (type === 'array') {
     ctl = `<input class="in mono draft-in" ${common} data-ty="array" value="${esc(val ? (val.list_value || []).join(', ') : '')}">`;
   } else if (type === 'secret') {
@@ -942,7 +1035,14 @@ function draftStructRowHtml(g, it, v, av, hasActive) {
       ? '已加密 · 留空不修改，输入以更新' : '输入明文，由服务端加密存储';
     ctl = `<input type="password" class="in draft-in" ${common} data-ty="secret" placeholder="${ph}" autocomplete="new-password">`;
   } else {
-    ctl = `<input class="in draft-in" ${common} data-ty="string" value="${esc(val ? val.str_value ?? '' : '')}">`;
+    const sval = val ? (val.str_value ?? '') : '';
+    const multiline = String(sval).includes('\n') || String(sval).includes('\r');
+    if (multiline) {
+      S.draftText[g.name + '/' + it.key] = sval;
+      ctl = `<textarea class="in mono draft-in" rows="3" ${common} data-text-key="${esc(g.name + '/' + it.key)}" data-ty="string" spellcheck="false"></textarea>`;
+    } else {
+      ctl = `<input class="in draft-in" ${common} data-ty="string" value="${esc(sval)}">`;
+    }
   }
   // fill-from-branch：非共享行输入控件右侧水平对齐「从其他分支取值填充」图标
   ctl = `<div class="fill-ctl">${ctl}${fillBtn(g, it)}</div>`;
@@ -1147,7 +1247,9 @@ actions.saveDraft = async function (el) {
       updates.push({ group: g, key: k, value: { type: 'bool', bool_value: inp.checked } });
     } else {
       const raw = inp.value;
-      if (!String(raw).trim()) {
+      // 只有「空串」算清空；纯空白/纯换行的 string 是合法值（多行值经 textarea 保存时不能被误删）。
+      // 其它类型保持原语义（空白视为未填，避免 int/json 用空格触发无意义校验错误）。
+      if (raw === '' || (ty !== 'string' && !String(raw).trim())) {
         if (hadDraft) deletes.push(key); // 清空 = 移除草稿值
         continue;
       }
@@ -2469,18 +2571,59 @@ function bindEvents() {
   // 登录（Enter 提交）
   $('login-form').addEventListener('submit', (e) => { e.preventDefault(); doLogin(); });
 
-  // 弹窗（含可选下拉：select 可见时回调收到 { value, select }，否则保持字符串，既有弹窗零影响）
-  $('modal-ok').addEventListener('click', () => {
+  // 弹窗（含可选下拉/文件：任一可见时回调收到 { value, select, file }，否则保持字符串，既有弹窗零影响）
+  // lockOnOk：先 await 回调，成功才关闭；失败/返回 false → 错误写 #modal-err 并保持打开。
+  $('modal-ok').addEventListener('click', async () => {
+    if (modalBusy) return; // 提交中禁止重复点击/Enter 重复提交
     const v = $('modal-input').value;
     const sv = $('modal-select-field').classList.contains('hidden') ? null : $('modal-select').value;
+    const fileShown = !$('modal-file-field').classList.contains('hidden');
+    const file = fileShown ? (($('modal-file').files && $('modal-file').files[0]) || null) : null;
+    const param = (sv === null && !fileShown) ? v : { value: v, select: sv, file };
     const cb = modalCb;
-    closeModal(true);
-    if (cb) cb(sv === null ? v : { value: v, select: sv });
+    if (!modalLock) {
+      closeModal(true);
+      if (cb) cb(param);
+      return;
+    }
+    if (!cb) { closeModal(true); return; }
+    const seq = modalSeq;
+    modalBusy = true;
+    $('modal-cancel').disabled = true;
+    await withBusy($('modal-ok'), async () => {
+      try {
+        const r = await cb(param);
+        if (seq === modalSeq && r !== false) closeModal(true);
+      } catch (e) {
+        if (seq !== modalSeq) return; // 旧请求返回：新弹窗已打开，不得写它的错误区
+        const el = $('modal-err');
+        el.textContent = (e && e.message) ? e.message : String(e);
+        el.classList.remove('hidden');
+      }
+    });
+    if (seq === modalSeq) {
+      modalBusy = false;
+      $('modal-cancel').disabled = false;
+    }
   });
   $('modal-cancel').addEventListener('click', () => closeModal(false));
   $('modal-overlay').addEventListener('mousedown', (e) => { if (e.target === $('modal-overlay')) closeModal(false); });
   $('modal-input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); $('modal-ok').click(); }
+  });
+  // 新建项目：.env 文件与克隆下拉互斥（双向清空；不用 disabled）
+  $('modal-file').addEventListener('change', () => {
+    const f = $('modal-file').files && $('modal-file').files[0];
+    if (!f) return;
+    $('modal-select').value = '';
+    const hint = $('modal-file-hint');
+    hint.textContent = (hint.dataset.base ? hint.dataset.base + '；' : '') + `已选择 ${f.name}（将忽略克隆）`;
+  });
+  $('modal-select').addEventListener('change', () => {
+    if (!$('modal-select').value) return;
+    $('modal-file').value = '';
+    const hint = $('modal-file-hint');
+    hint.textContent = hint.dataset.base || '';
   });
   $('cfg-overlay').addEventListener('mousedown', (e) => { if (e.target === $('cfg-overlay')) actions.closeCfg(); });
   $('token-overlay').addEventListener('mousedown', (e) => { if (e.target === $('token-overlay')) actions.closeTokenModal(); });

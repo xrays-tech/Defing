@@ -989,3 +989,18 @@ pre { margin: 0; }
 .ref-grow .gkey { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .ref-grow .gkey .badge.ref-badge { margin: 0; flex-shrink: 0; }
 
+
+/* ---------- 新建项目 .env 导入（file 字段） ---------- */
+#modal-file { padding: 5px 8px; }
+#modal-file::file-selector-button {
+  margin-right: 8px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--fg);
+  cursor: pointer;
+  font: inherit;
+}
+#modal-file::file-selector-button:hover { border-color: var(--accent); }
+#modal-err { display: block; white-space: pre-wrap; line-height: 1.5; }
