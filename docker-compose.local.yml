@@ -23,6 +23,11 @@ name: dsh-local
 
 x-ubuntu: &ubuntu
   image: ubuntu:24.04
+  # kiri 引擎给容器的默认 DNS 上游是 1.1.1.1（默认桥）/宿主 loopback（自定义网络），
+  # 在受限网络下无法解析外部域名；显式指定可用上游。compose 服务名仍由内嵌 DNS 解析。
+  dns:
+    - 223.5.5.5
+    - 114.114.114.114
 
 services:
   # 一次性构建器：cargo build --release 后把二进制拷贝到 /app（= 宿主 local-bin/）
@@ -126,11 +131,14 @@ services:
       DSH_PROJECT: example-site
       DSH_BRANCH: dev
       DSH_GROUP: site
+      # 数据面只读通道需 token（dev-single 启动时打印的「开发数据面 token」）。
+      # 缺省为空则匿名访问，dev-single 下会 401。运行示例：DSH_TOKEN=<token> docker compose ... up -d example-site
+      DSH_TOKEN: "${DSH_TOKEN:-}"
     volumes:
       - ./example:/site:ro
       - ./sdk/python:/app/sdk:ro
     ports:
-      - "127.0.0.1:8000:8000"         # 站点仅绑定本机
+      - "127.0.0.1:${DSH_SITE_PORT:-8000}:8000"         # 站点仅绑定本机（宿主端口可用 DSH_SITE_PORT 覆盖）
     depends_on:
       defing:
         condition: service_healthy

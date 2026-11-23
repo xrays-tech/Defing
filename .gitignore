@@ -60,3 +60,5 @@ server/target-host/
 
 # Deepwork local progress
 .slim/deepwork/
+# 项目内临时目录（替代 /tmp，规避 tmpfs per-user 配额）
+/.tmp/

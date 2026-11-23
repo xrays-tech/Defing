@@ -157,7 +157,7 @@ def set_title_command() -> int:
         return 2
     new_title = sys.argv[2]
 
-    client = ConfigClient([DSH_ENDPOINT])
+    client = ConfigClient([DSH_ENDPOINT], token=os.environ.get("DSH_TOKEN") or None)
     snap = client.get(DSH_PROJECT, DSH_BRANCH)
     group = (snap.get("groups") or {}).get(DSH_GROUP) or {}
     api = AdminApi(DSH_ENDPOINT, os.environ.get("ADMIN_PASSWORD", ""))
@@ -431,7 +431,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve_command() -> int:
-    client = ConfigClient([DSH_ENDPOINT])
+    client = ConfigClient([DSH_ENDPOINT], token=os.environ.get("DSH_TOKEN") or None)
     print(f"[serve] dsh={DSH_ENDPOINT} project={DSH_PROJECT}/{DSH_BRANCH}/{DSH_GROUP}")
 
     try:
