@@ -80,7 +80,7 @@ paths:
                 type: array
                 items: { $ref: '#/components/schemas/Project' }
     post:
-      summary: 创建项目（name 全局唯一；可选 clone_from 克隆源项目已发布结构）
+      summary: 创建项目（name 全局唯一；可选 clone_from 克隆源项目已发布结构；从 .env 导入见 /api/v1/project-imports/env）
       requestBody:
         required: true
         content:
@@ -108,6 +108,58 @@ paths:
                     items: { type: string }
         '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/ValidationFailed' }
+  /api/v1/project-imports/env:
+    post:
+      summary: 从 .env 导入新建项目（超级管理员；原子创建结构 v1 + dev/test/prod 三支 v1）
+      description: |
+        解析 KEY=VALUE 文本：单组 default、全部 string、三支同值并各自发布 v1；
+        文件 ≤256KiB、单项值 ≤64KiB、≤10000 项。失败 422，detail.errors 携带行号。
+        该端点不在 /projects/{p} 命名空间内，避免与项目名冲突。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, env_content]
+              properties:
+                name: { type: string, maxLength: 128 }
+                env_content:
+                  type: string
+                  maxLength: 262144
+                  description: .env 文本；服务端按 UTF-8 **字节**校验 ≤256KiB（OpenAPI maxLength 为码点，仅近似）
+                env_filename:
+                  type: string
+                  description: 可选；仅用于版本 comment/审计（去控制字符、截断 100 字符）
+      responses:
+        '200':
+          description: 已创建（dev/test/prod 各发布 v1）
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, branches, imported_items, warnings, warning_count]
+                properties:
+                  id: { type: string }
+                  branches:
+                    type: array
+                    items: { type: string }
+                  imported_items: { type: integer }
+                  warnings:
+                    type: array
+                    items:
+                      type: object
+                      required: [line, message]
+                      properties:
+                        line: { type: integer }
+                        message: { type: string }
+                  warning_count: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { description: 请求体超过框架上限（axum 默认 2MB；非 ErrorBody） }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+        '429': { description: 项目总数达到上限（ERR_LIMIT_EXCEEDED，既有语义） }
   /api/v1/projects/{p}:
     get:
       summary: 项目详情
@@ -991,6 +1043,11 @@ components:
           schema: { $ref: '#/components/schemas/ErrorBody' }
     NotFound:
       description: 不存在（ERR_NOT_FOUND）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorBody' }
+    Forbidden:
+      description: 已认证但无权访问（ERR_FORBIDDEN）
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorBody' }

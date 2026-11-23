@@ -296,6 +296,15 @@ struct CreateProjectReq {
 }
 
 #[derive(Deserialize)]
+struct ImportEnvReq {
+    name: String,
+    env_content: String,
+    /// 仅用于版本 comment/审计；去控制字符并截断，不进入结构/键。
+    #[serde(default)]
+    env_filename: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct CreateBranchReq {
     name: String,
     #[serde(default)]
@@ -926,6 +935,104 @@ async fn create_project(
     Ok(Json(
         serde_json::json!({ "id": pid.as_str(), "branches": ["dev", "test", "prod"] }),
     ))
+}
+
+/// `.env` 导入：超级管理员专用。解析在 API 层（纯函数），命令承载解析结果，
+/// 由状态机一次 apply 原子完成「项目 + 结构 v1 + 三支相同草稿 + 三支 v1 发布」。
+async fn import_project_env(
+    principal: axum::Extension<dsh_core::Principal>,
+    State(app): State<ApiState>,
+    Json(req): Json<ImportEnvReq>,
+) -> ApiResult<serde_json::Value> {
+    // 路由已在项目命名空间外（矩阵默认拒绝 GA/PA）；handler 再防御未来矩阵改动。
+    if !is_super(&principal.0) {
+        return Err(ApiError(dsh_core::Error::new(
+            dsh_core::ErrorKind::Forbidden,
+            "仅超级管理员可导入项目",
+        ))
+        .into());
+    }
+    // 先校验项目名，避免非法名请求把整包（≤256KiB 文本 + 三份快照）写进 Raft 日志后
+    // 才在 apply 被拒（无意义复制/落盘）。
+    if !dsh_core::state::valid_project_name(&req.name) {
+        return Err(ApiError(dsh_core::Error::validation(format!(
+            "invalid project name: {:?}",
+            req.name
+        )))
+        .into());
+    }
+    if req.env_content.len() > dsh_core::env_import::MAX_ENV_BYTES {
+        return Err(ApiError(dsh_core::Error::validation(format!(
+            "env 文件超过上限 {} KiB",
+            dsh_core::env_import::MAX_ENV_BYTES / 1024
+        )))
+        .into());
+    }
+    let parsed = dsh_core::env_import::parse_env(&req.env_content).map_err(ApiError::from)?;
+    let dsh_core::env_import::ParsedEnv {
+        groups,
+        values,
+        item_count,
+        warnings,
+        warning_count,
+    } = parsed;
+    let filename = sanitize_env_filename(req.env_filename.as_deref());
+    let comment = match &filename {
+        Some(f) => format!("从 .env 导入（{f}）"),
+        None => "从 .env 导入".to_string(),
+    };
+    let pid = ProjectId(req.name.clone());
+    let ts = now_ms();
+    app.write(
+        &Command::ProjectImportEnv {
+            name: req.name.clone(),
+            groups,
+            values,
+            comment,
+            operator: principal_op(&principal),
+            ts,
+        },
+        ts,
+    )
+    .await?;
+    let branches = ["dev", "test", "prod"];
+    let mut detail = serde_json::json!({
+        "items": item_count,
+        "branches": branches,
+        "warning_count": warning_count,
+    });
+    if let Some(f) = &filename {
+        detail["filename"] = serde_json::Value::String(f.clone());
+    }
+    app.audit
+        .append(
+            "project_import_env",
+            Some(pid.as_str().into()),
+            None,
+            None,
+            None,
+            detail,
+            &principal_op(&principal),
+        )
+        .await;
+    Ok(Json(serde_json::json!({
+        "id": pid.as_str(),
+        "branches": branches,
+        "imported_items": item_count,
+        "warnings": warnings,
+        "warning_count": warning_count,
+    })))
+}
+
+/// 文件名仅用于 comment/审计：去控制字符、trim、截断 100 字符。
+fn sanitize_env_filename(raw: Option<&str>) -> Option<String> {
+    let filtered: String = raw?.chars().filter(|c| !c.is_control()).take(100).collect();
+    let trimmed = filtered.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 async fn list_projects(
@@ -5262,6 +5369,7 @@ pub fn build_router(app: ApiState) -> Router {
             "/api/v1/admins/{u}",
             delete(delete_global_admin).put(set_global_admin_password),
         )
+        .route("/api/v1/project-imports/env", post(import_project_env))
         .route("/api/v1/projects", get(list_projects).post(create_project))
         .route(
             "/api/v1/projects/{p}/admins",

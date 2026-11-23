@@ -606,6 +606,7 @@
             "force_logout",
             "set_password",
             "project_create",
+            "project_import_env",
             "project_delete",
             "branch_create",
             "branch_delete",

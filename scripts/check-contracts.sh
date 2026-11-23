@@ -33,6 +33,11 @@ need = ["ItemDef","GroupDef","Structure","StructureDraft","Value","Ciphertext",
 missing = [n for n in need if n not in defs]
 assert not missing, f"missing $defs: {missing}"
 print(f"storage schema OK: {len(defs)} $defs")
+
+# 审计动作是封闭枚举：新增 action 必须同步（check $defs 存在性不会发现遗漏）
+actions = (defs.get("AuditEntry", {}).get("properties", {}).get("action", {}) or {}).get("enum")
+assert actions and "project_import_env" in actions, f"AuditEntry.action missing project_import_env: {actions}"
+print("audit action enum OK")
 PY
 
 echo "ALL CONTRACTS OK"
