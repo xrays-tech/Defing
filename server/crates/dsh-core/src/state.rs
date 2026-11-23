@@ -72,8 +72,8 @@ fn save<T: Serialize>(store: &dyn Store, key: &str, value: &T) -> Result<(), Err
     store.put(key.as_bytes(), &raw)
 }
 
-/// 项目名合法性（[a-z0-9][a-z0-9-]{0,127}）。
-fn valid_name(name: &str) -> bool {
+/// 项目名合法性（[a-z0-9][a-z0-9-]{0,127}）。API 预校验与 apply 共用。
+pub fn valid_project_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_PROJECT_NAME_BYTES
         && name
@@ -81,6 +81,10 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         && name.as_bytes()[0] != b'-'
         && name.as_bytes()[name.len() - 1] != b'-'
+}
+
+fn valid_name(name: &str) -> bool {
+    valid_project_name(name)
 }
 
 /// 分支名合法性（[a-z0-9][a-z0-9-]{0,63}）。
@@ -1076,6 +1080,21 @@ impl StateMachine {
                 operator,
                 clone_from.as_deref(),
             ),
+            Command::ProjectImportEnv {
+                name,
+                groups,
+                values,
+                comment,
+                operator,
+                ts,
+            } => self.apply_project_import_env(
+                name,
+                groups,
+                values,
+                comment,
+                Self::eff_ts(ts, now_ms),
+                operator,
+            ),
             Command::ProjectDelete { id, operator } => self.apply_project_delete(id, operator),
             Command::BranchCreate {
                 project,
@@ -1392,13 +1411,8 @@ impl StateMachine {
         }
     }
 
-    fn apply_project_create(
-        &mut self,
-        name: &str,
-        now_ms: i64,
-        _operator: &str,
-        clone_from: Option<&str>,
-    ) -> ApplyOutcome {
+    /// 项目创建前置校验（普通创建与 .env 导入共用）：名称 / 项目总数 / 重名。
+    fn ensure_new_project(&self, name: &str) -> Result<ProjectId, Error> {
         if !valid_name(name) {
             return Err(Error::validation(format!("invalid project name: {name:?}")));
         }
@@ -1410,6 +1424,37 @@ impl StateMachine {
         if self.get_project(&id)?.is_some() {
             return Err(Error::conflict(format!("project {name} already exists")));
         }
+        Ok(id)
+    }
+
+    /// 落项目记录 + 名称索引 + 结构 v1（分支由调用方按用例创建）。
+    fn write_project_base(
+        &mut self,
+        id: &ProjectId,
+        name: &str,
+        now_ms: i64,
+        groups: Vec<GroupDef>,
+    ) -> Result<(), Error> {
+        let project = Project {
+            id: id.clone(),
+            name: name.to_string(),
+            created_at: now_ms,
+        };
+        let structure = Structure { version: 1, groups };
+        self.save_pending(&project_key(id), &project)?;
+        self.save_pending(&idx_pname(name), &"1")?;
+        self.save_pending(&struct_key(id), &structure)?;
+        Ok(())
+    }
+
+    fn apply_project_create(
+        &mut self,
+        name: &str,
+        now_ms: i64,
+        _operator: &str,
+        clone_from: Option<&str>,
+    ) -> ApplyOutcome {
+        let id = self.ensure_new_project(name)?;
         // 克隆源：读取源项目已发布结构（确定性：仅读 Raft 复制状态，D20）
         let mut groups: Vec<GroupDef> = Vec::new();
         if let Some(src) = clone_from {
@@ -1437,15 +1482,7 @@ impl StateMachine {
             }
             groups = src_struct.groups;
         }
-        let project = Project {
-            id: id.clone(),
-            name: name.to_string(),
-            created_at: now_ms,
-        };
-        let structure = Structure { version: 1, groups };
-        self.save_pending(&project_key(&id), &project)?;
-        self.save_pending(&idx_pname(name), &"1")?;
-        self.save_pending(&struct_key(&id), &structure)?;
+        self.write_project_base(&id, name, now_ms, groups)?;
         for default_branch in [BranchName::DEV, BranchName::TEST, BranchName::PROD] {
             self.save_pending(
                 &branch_state_key(&id, &BranchName(default_branch.to_string())),
@@ -1453,6 +1490,68 @@ impl StateMachine {
             )?;
         }
         Ok(vec![])
+    }
+
+    /// `.env` 导入：项目 + 结构 v1 + 三支相同草稿 + 三支各发布 v1，单命令原子完成。
+    fn apply_project_import_env(
+        &mut self,
+        name: &str,
+        groups: &[GroupDef],
+        values: &BTreeMap<String, BTreeMap<String, Value>>,
+        comment: &str,
+        now_ms: i64,
+        operator: &str,
+    ) -> ApplyOutcome {
+        let id = self.ensure_new_project(name)?;
+        let errs = crate::env_import::validate_import_payload(groups, values);
+        if !errs.is_empty() {
+            return Err(Error::validation(errs.join("; ")));
+        }
+        let comment = if comment.is_empty() {
+            "从 .env 导入"
+        } else {
+            comment
+        };
+        if comment.len() > MAX_COMMENT_BYTES {
+            return Err(Error::validation("comment too long"));
+        }
+        self.write_project_base(&id, name, now_ms, groups.to_vec())?;
+        let mut events = Vec::new();
+        for default_branch in [BranchName::DEV, BranchName::TEST, BranchName::PROD] {
+            let branch = BranchName(default_branch.to_string());
+            let mut st = BranchState::new(1);
+            st.value_draft = values
+                .iter()
+                .map(|(group, items)| {
+                    let drafts = items
+                        .iter()
+                        .map(|(key, value)| {
+                            (
+                                key.clone(),
+                                DraftValue {
+                                    value: value.clone(),
+                                    updated_at: now_ms,
+                                },
+                            )
+                        })
+                        .collect();
+                    (group.clone(), drafts)
+                })
+                .collect();
+            st.draft_rev = 1;
+            self.save_pending(&branch_state_key(&id, &branch), &st)?;
+            let rid = format!("env-import:{name}:{}", branch.as_str());
+            events.extend(self.apply_publish(
+                &id,
+                &branch,
+                comment,
+                &rid,
+                now_ms,
+                operator,
+                PublishPolicy::Block,
+            )?);
+        }
+        Ok(events)
     }
 
     fn apply_project_delete(&mut self, id: &ProjectId, _operator: &str) -> ApplyOutcome {
@@ -3749,6 +3848,205 @@ mod tests {
         let st = s.get_structure(&ProjectId("dst".into())).unwrap().unwrap();
         assert_eq!(st.version, 1);
         assert!(st.groups.is_empty());
+    }
+
+    // ---------------- project-env-import ----------------
+
+    fn import_groups() -> Vec<GroupDef> {
+        vec![GroupDef {
+            name: "default".into(),
+            items: ["HOST", "PORT"]
+                .iter()
+                .map(|k| ItemDef {
+                    key: (*k).into(),
+                    ty: ValueType::String,
+                    required: false,
+                    secret: false,
+                    validate: None,
+                    description: None,
+                    shared: false,
+                })
+                .collect(),
+        }]
+    }
+
+    fn import_values() -> BTreeMap<String, BTreeMap<String, Value>> {
+        let mut values = BTreeMap::new();
+        values.insert(
+            "default".into(),
+            BTreeMap::from([
+                ("HOST".into(), Value::String("10.0.0.1".into())),
+                ("PORT".into(), Value::String("6379".into())),
+            ]),
+        );
+        values
+    }
+
+    fn import_cmd(name: &str) -> Command {
+        Command::ProjectImportEnv {
+            name: name.into(),
+            groups: import_groups(),
+            values: import_values(),
+            comment: String::new(),
+            operator: String::new(),
+            ts: 0,
+        }
+    }
+
+    #[test]
+    fn project_import_env_creates_and_publishes_all_branches() {
+        let mut s = sm();
+        let events = s.apply(&import_cmd("api"), 10).unwrap();
+        assert_eq!(events.len(), 3, "三支各一条 ValuePublish 事件");
+        assert!(events
+            .iter()
+            .all(|e| e.version == 1 && e.changes.len() == 2));
+        assert!(events
+            .iter()
+            .all(|e| e.ty == EventType::ValuePublish && e.structure_version == 1));
+
+        let id = ProjectId("api".into());
+        assert_eq!(s.get_project(&id).unwrap().unwrap().created_at, 10);
+        let st = s.get_structure(&id).unwrap().unwrap();
+        assert_eq!(st.version, 1);
+        assert_eq!(st.groups.len(), 1);
+        assert_eq!(st.groups[0].name, "default");
+        assert_eq!(st.groups[0].items[0].key, "HOST");
+        assert_eq!(st.groups[0].items[0].ty, ValueType::String);
+        assert!(!st.groups[0].items[0].required);
+        assert!(!st.groups[0].items[0].secret);
+
+        for b in ["dev", "test", "prod"] {
+            let branch = BranchName(b.into());
+            let bs = s.get_branch_state(&id, &branch).unwrap().unwrap();
+            assert_eq!(bs.active_version, 1, "{b}");
+            assert_eq!(bs.structure_version, 1, "{b}");
+            assert!(bs.value_draft.is_empty(), "{b} 发布后草稿应清空");
+            assert_eq!(bs.draft_rev, 1);
+            let cfg = s.get_config(&id, &branch, 0).unwrap();
+            assert_eq!(cfg.version, 1);
+            assert_eq!(
+                cfg.groups["default"]["HOST"],
+                Value::String("10.0.0.1".into())
+            );
+            assert_eq!(cfg.groups["default"]["PORT"], Value::String("6379".into()));
+            let hist = s.version_history(&id, &branch).unwrap();
+            assert_eq!(hist.len(), 1);
+            assert_eq!(hist[0].kind, VersionKind::Full);
+            assert_eq!(hist[0].comment, "从 .env 导入");
+        }
+    }
+
+    #[test]
+    fn project_import_env_duplicate_project_is_conflict() {
+        let mut s = sm();
+        s.apply(&import_cmd("api"), 1).unwrap();
+        let before = s.get_structure(&ProjectId("api".into())).unwrap().unwrap();
+        let e = s
+            .apply(&import_cmd("api"), 2)
+            .expect_err("duplicate project must conflict");
+        assert_eq!(e.kind, ErrorKind::Conflict);
+        let after = s.get_structure(&ProjectId("api".into())).unwrap().unwrap();
+        assert_eq!(before, after, "冲突不得覆盖既有项目");
+    }
+
+    #[test]
+    fn project_import_env_payload_errors_are_atomic() {
+        let cases: Vec<Command> = vec![
+            // 缺值
+            {
+                let mut c = import_cmd("p1");
+                if let Command::ProjectImportEnv { values, .. } = &mut c {
+                    values.get_mut("default").unwrap().remove("HOST");
+                }
+                c
+            },
+            // 多余值
+            {
+                let mut c = import_cmd("p2");
+                if let Command::ProjectImportEnv { values, .. } = &mut c {
+                    values
+                        .get_mut("default")
+                        .unwrap()
+                        .insert("EXTRA".into(), Value::String("x".into()));
+                }
+                c
+            },
+            // 值类型不符
+            {
+                let mut c = import_cmd("p3");
+                if let Command::ProjectImportEnv { values, .. } = &mut c {
+                    values
+                        .get_mut("default")
+                        .unwrap()
+                        .insert("HOST".into(), Value::Int(1));
+                }
+                c
+            },
+            // 空结构
+            {
+                let mut c = import_cmd("p4");
+                if let Command::ProjectImportEnv { groups, values, .. } = &mut c {
+                    groups.clear();
+                    values.clear();
+                }
+                c
+            },
+            // 共享项
+            {
+                let mut c = import_cmd("p5");
+                if let Command::ProjectImportEnv { groups, .. } = &mut c {
+                    groups[0].items[0].shared = true;
+                }
+                c
+            },
+            // comment 超长
+            {
+                let mut c = import_cmd("p6");
+                if let Command::ProjectImportEnv { comment, .. } = &mut c {
+                    *comment = "x".repeat(MAX_COMMENT_BYTES + 1);
+                }
+                c
+            },
+        ];
+        for (idx, cmd) in cases.into_iter().enumerate() {
+            let name = format!("p{}", idx + 1);
+            let mut s = sm();
+            let e = s.apply(&cmd, 1).expect_err("payload must be rejected");
+            assert_eq!(e.kind, ErrorKind::Validation, "{name}: {e:?}");
+            let id = ProjectId(name.clone());
+            assert!(s.get_project(&id).unwrap().is_none(), "{name} 不得落项目");
+            assert!(s.get_structure(&id).unwrap().is_none(), "{name} 不得落结构");
+            for b in ["dev", "test", "prod"] {
+                assert!(
+                    s.get_branch_state(&id, &BranchName(b.into()))
+                        .unwrap()
+                        .is_none(),
+                    "{name}/{b} 不得落分支"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn project_import_env_reimport_after_delete_restores_values() {
+        let mut s = sm();
+        let id = ProjectId("api".into());
+        s.apply(&import_cmd("api"), 1).unwrap();
+        let before = s.get_config(&id, &BranchName("dev".into()), 0).unwrap();
+        s.apply(
+            &Command::ProjectDelete {
+                id: id.clone(),
+                operator: String::new(),
+            },
+            2,
+        )
+        .unwrap();
+        assert!(s.get_project(&id).unwrap().is_none());
+        s.apply(&import_cmd("api"), 3).unwrap();
+        let after = s.get_config(&id, &BranchName("dev".into()), 0).unwrap();
+        assert_eq!(before.groups, after.groups, "误删后同名重建应恢复键值");
+        assert_eq!(after.version, 1);
     }
 }
 

@@ -37,6 +37,21 @@ pub enum Command {
         #[serde(default)]
         clone_from: Option<String>,
     },
+    /// 新建项目并原子导入 `.env` 解析结果：结构 v1 + dev/test/prod 相同值 + 三支各发布 v1。
+    /// 载荷是解析结果（不是原文）：解析策略在 API 层，apply 只做校验/落库/发布，重放确定性不受解析规则演进影响。
+    ProjectImportEnv {
+        name: String,
+        groups: Vec<GroupDef>,
+        /// group → key → value（三个默认分支共用；apply 校验与 groups 恰好覆盖）
+        values: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Value>>,
+        #[serde(default)]
+        comment: String,
+        #[serde(default)]
+        operator: String,
+        /// 墙钟 ms（API 层注入；0 = 回退 apply 的 now_ms 参数，旧日志重放兼容）
+        #[serde(default)]
+        ts: i64,
+    },
     ProjectDelete {
         id: ProjectId,
         #[serde(default)]
@@ -382,6 +397,7 @@ impl std::fmt::Display for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let name = match self {
             Self::ProjectCreate { .. } => "ProjectCreate",
+            Self::ProjectImportEnv { .. } => "ProjectImportEnv",
             Self::ProjectDelete { .. } => "ProjectDelete",
             Self::BranchCreate { .. } => "BranchCreate",
             Self::BranchDelete { .. } => "BranchDelete",
