@@ -731,10 +731,11 @@ async function loadBranch() {
   }
 }
 
-/* ---------- 从其他分支取值填充（fill-from-branch） ---------- */
+/* ---------- 草稿页填充：自动生成 / 从其他分支取值（fill-from-branch） ---------- */
 // 设计：dev_docs/design/fill-from-branch.md。纯前端复用分支详情接口 + 会话内缓存；
-// 非共享项行内图标 → 弹出「有值分支」列表（草稿优先 + 发布并列，排除当前分支）→ 点击类型化填入；
-// secret 仅「已发布值」可填充：经既有 reveal 审计通道（config_reveal）取明文写入，明文不显示。
+// 非共享项行内图标 → 浮层（string/secret 另有「自动生成」区）→ 填入当前控件；
+// 分支候选：草稿优先 + 发布并列，排除当前分支；secret 仅「已发布值」可填充：
+// 经既有 reveal 审计通道（config_reveal）取明文写入，明文不显示。
 
 // 源 Value JSON → 原始文本（填充用；secret 密文/掩码对象无字段 → ''）
 function fillValueRaw(v) {
@@ -828,9 +829,53 @@ async function fillSecretPlaintext(g, k, branch) {
   return (v === undefined || v === null) ? null : String(v);
 }
 
+// 自动生成（仅 string / secret）：浏览器端 Web Crypto CSPRNG，不发起请求、零 API 变更。
+// 生成值直接写入当前控件并标记未保存；secret 明文不显示、不进 toast/日志（与既有 secret 填充一致）。
+const FILL_GENERATORS = [
+  { kind: 'jwt', label: 'JWT_SECRET', hint: '64 字符 base64url（48 字节）', make: () => bytesToBase64Url(randomBytes(48)) },
+  { kind: 'aes', label: 'AES-256 密钥', hint: '32 字节（44 字符 Base64）', make: () => bytesToBase64(randomBytes(32)) },
+  { kind: 'hex', label: '随机 Hex', hint: '32 字符（16 字节）', make: () => bytesToHex(randomBytes(16)) },
+];
+
+function randomBytes(n) {
+  const b = new Uint8Array(n);
+  crypto.getRandomValues(b); // CSPRNG；不使用 Math.random
+  return b;
+}
+
+function bytesToHex(b) {
+  let s = '';
+  for (const x of b) s += x.toString(16).padStart(2, '0');
+  return s;
+}
+
+function bytesToBase64(b) {
+  let s = '';
+  for (const x of b) s += String.fromCharCode(x);
+  return btoa(s);
+}
+
+function bytesToBase64Url(b) {
+  return bytesToBase64(b).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+// 生成区 HTML：仅 string / secret 类型渲染；非 string/secret 保持原浮层结构不变
+function fillGenerateHtml(g, k, ty) {
+  if (ty !== 'string' && ty !== 'secret') return '';
+  const rows = FILL_GENERATORS.map((x) =>
+    `<button type="button" class="fill-row fill-gen" data-act="fillGenerate" data-kind="${x.kind}" data-g="${esc(g)}" data-k="${esc(k)}" data-ty="${esc(ty)}" title="${esc(x.label + '：' + x.hint)}">` +
+    `<span class="mono small" style="flex-shrink:0">${esc(x.label)}</span>` +
+    `<span class="fill-val fill-gen-hint">${esc(x.hint)}</span></button>`).join('');
+  return `<div class="fill-sec">自动生成</div>${rows}`;
+}
+
+// 浮层渲染代次守卫：快速连点不同图标时，后发起的渲染覆盖先发起者（防内容串 key）
+let fillPopReq = null;
+
 function closeFillPop() {
   const pop = $('fill-pop');
   if (pop) pop.classList.add('hidden');
+  fillPopReq = null; // 关闭后作废在途渲染，避免加载完成后把已关闭的浮层重新弹出
 }
 
 // 浮层定位：锚定图标下方，视口越界上翻/夹紧
@@ -846,14 +891,19 @@ function anchorFillPop(anchor) {
   pop.style.top = top + 'px';
 }
 
-// 浮层渲染代次守卫：快速连点不同图标时，后发起的渲染覆盖先发起者（防内容串 key）
-let fillPopReq = null;
-
 async function renderFillPop(g, k, ty, anchor) {
   const pop = $('fill-pop');
   if (!pop) return;
   const req = { g, k };
   fillPopReq = req;
+  const head = `<div class="fill-head"><span class="mono small">${esc(g + '/' + k)}</span>` +
+    `<button type="button" class="icon-btn" data-act="fillRefresh" data-g="${esc(g)}" data-k="${esc(k)}" data-ty="${esc(ty)}" title="刷新" aria-label="刷新"><svg class="ic"><use href="#i-refresh"/></svg></button></div>`;
+  const gen = fillGenerateHtml(g, k, ty);
+  const branchHead = gen ? '<div class="fill-sec">从其他分支填充</div>' : '';
+  // 生成选项不依赖网络：先绘制浮层，分支候选加载完再补齐（首次打开无需等待 N 个 GET）
+  pop.innerHTML = head + gen + branchHead + '<div class="fill-empty">正在加载其他分支…</div>';
+  pop.classList.remove('hidden');
+  anchorFillPop(anchor);
   const noOthers = (S.branches || []).filter((b) => b.name !== S.branch).length === 0;
   let rows = [], errors = [];
   try {
@@ -862,17 +912,15 @@ async function renderFillPop(g, k, ty, anchor) {
     errors = (cache && cache.errors) || [];
   } catch (e) {
     if (e.expired) return;
-    if (fillPopReq !== req) return; // 已被更新的请求取代
-    pop.innerHTML = `<div class="fill-head"><span class="mono small">${esc(g + '/' + k)}</span></div>` +
+    if (fillPopReq !== req) return; // 已被更新的请求/关闭取代
+    pop.innerHTML = head + gen + branchHead +
       `<div class="fill-err">加载失败：${esc(e.message)}</div>` +
       `<button type="button" class="btn sm ghost" data-act="fillRefresh" data-g="${esc(g)}" data-k="${esc(k)}" data-ty="${esc(ty)}">重试</button>`;
     pop.classList.remove('hidden');
     anchorFillPop(anchor);
     return;
   }
-  if (fillPopReq !== req) return; // 已被更新的请求取代
-  const head = `<div class="fill-head"><span class="mono small">${esc(g + '/' + k)}</span>` +
-    `<button type="button" class="icon-btn" data-act="fillRefresh" data-g="${esc(g)}" data-k="${esc(k)}" data-ty="${esc(ty)}" title="刷新" aria-label="刷新"><svg class="ic"><use href="#i-refresh"/></svg></button></div>`;
+  if (fillPopReq !== req) return; // 已被更新的请求/关闭取代
   const errs = errors.map((er) =>
     `<div class="fill-err">分支 ${esc(er.name)} 拉取失败：${esc(er.message)}</div>`).join('');
   let body;
@@ -895,7 +943,7 @@ async function renderFillPop(g, k, ty, anchor) {
         `<span class="mono small" style="flex-shrink:0">${esc(r.branch)}</span>${badge}${valHtml}</button>`;
     }).join('');
   }
-  pop.innerHTML = head + errs + body;
+  pop.innerHTML = head + gen + branchHead + errs + body;
   pop.classList.remove('hidden');
   anchorFillPop(anchor);
 }
@@ -926,6 +974,26 @@ actions.fillPick = async function (el) {
     toast(`已从分支 ${branch} 填充`);
     closeFillPop();
   }
+};
+
+// 自动生成值写入当前控件（string/secret 均为文本 input 或 textarea）；明文只落 DOM，不打印
+function applyGeneratedToControl(g, k, raw) {
+  const inp = document.querySelector(`#pane-draft .draft-in[data-g="${g}"][data-k="${k}"]`);
+  if (!inp) { showErrorModal('未找到当前配置项输入框，请刷新草稿页后重试'); return false; }
+  inp.value = raw;
+  markDraftDirty();
+  return true;
+}
+
+actions.fillGenerate = function (el) {
+  const g = el.dataset.g, k = el.dataset.k, ty = el.dataset.ty || 'string';
+  const gen = FILL_GENERATORS.find((x) => x.kind === el.dataset.kind);
+  if (!gen) return;
+  if (!applyGeneratedToControl(g, k, gen.make())) return;
+  toast(ty === 'secret'
+    ? `已生成 ${gen.label} 并填入 secret（明文不显示，保存后生效）`
+    : `已生成 ${gen.label} 并填入`);
+  closeFillPop();
 };
 
 actions.fillRefresh = async function (el) {
@@ -1064,8 +1132,13 @@ function draftStructRowHtml(g, it, v, av, hasActive) {
 }
 
 // fill-from-branch：行内「从其他分支取值填充」图标按钮（无 draft-in class，不参与保存收集与 dirty 监听）
+// string/secret 额外提供「自动生成」选项，故 title 按类型区分（同一图标入口）
 function fillBtn(g, it) {
-  return `<button type="button" class="icon-btn draft-fill" data-act="fillFromBranch" data-g="${esc(g.name)}" data-k="${esc(it.key)}" data-ty="${esc(it.type || 'string')}" title="从其他分支取值填充" aria-label="从其他分支取值填充"><svg class="ic"><use href="#i-import"/></svg></button>`;
+  const ty = it.type || 'string';
+  const tip = (ty === 'string' || ty === 'secret')
+    ? '填充：自动生成或从其他分支取值'
+    : '从其他分支取值填充';
+  return `<button type="button" class="icon-btn draft-fill" data-act="fillFromBranch" data-g="${esc(g.name)}" data-k="${esc(it.key)}" data-ty="${esc(ty)}" title="${tip}" aria-label="${tip}"><svg class="ic"><use href="#i-import"/></svg></button>`;
 }
 
 // 引用共享绑定行（草稿页）：下拉选择本分支引用的共享项（按结构声明 type 过滤）+ 物化值展示。

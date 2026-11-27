@@ -590,6 +590,10 @@ textarea.code { min-height: 140px; }
 .fill-row:hover { background: var(--surface-2); }
 .fill-row[disabled] { opacity: .55; cursor: not-allowed; }
 .fill-row .fill-val { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; }
+/* 自动生成区（string / secret）：分节标题 + 右侧规格提示 */
+.fill-sec { padding: 7px 4px 2px; color: var(--fg-faint); font-size: 11px; }
+.fill-sec ~ .fill-sec { margin-top: 6px; border-top: 1px solid var(--border); }
+.fill-row.fill-gen .fill-gen-hint { color: var(--fg-faint); font-family: inherit; font-size: 11.5px; text-align: right; }
 .fill-empty, .fill-err { padding: 10px 8px; color: var(--fg-faint); font-size: 12px; }
 .fill-err { color: var(--err); }
 
