@@ -8,6 +8,7 @@ pub mod command;
 pub mod diff;
 pub mod env_import;
 pub mod error;
+pub mod interpolate;
 pub mod keys;
 pub mod limits;
 pub mod model;
@@ -22,10 +23,11 @@ pub use model::{
     AdminSession, AuditEntry, BranchName, BranchState, ChangeKind, Ciphertext, DiffEntry,
     DraftValue, EventType, GlobalAdminAccount, GrayRule, GroupDef, ItemDef, LabelSelector,
     Principal, Project, ProjectAdminAccount, ProjectId, ProjectTokenRecord, PublishEvent,
-    SharedItem, SnapshotMap, Structure, StructureDraft, Value, ValueType, VersionKind,
-    VersionRecord,
+    SharedItem, SnapshotMap, Structure, StructureDraft, TemplateLayer, Value, ValueType,
+    VersionKind, VersionRecord,
 };
 pub use state::{
-    token_hash, ApplyOutcome, ClientCtx, ConfigSnapshot, ResolvedVersion, StateMachine,
+    token_hash, ApplyOutcome, ClientCtx, ConfigSnapshot, PreviewOutcome, ResolvedVersion,
+    StateMachine,
 };
 pub use store::{InMemoryStore, Store};

@@ -1844,9 +1844,11 @@ impl StateMachineStore {
                                     }
                                 }
                                 events.extend(applied.iter().cloned());
+                                let warnings = sm.take_last_warnings();
                                 resp = Ok(crate::types::WriteAck {
                                     version: events.first().map(|e| e.version).unwrap_or(0),
                                     events: applied,
+                                    warnings,
                                 });
                             }
                             Err(e) => {

@@ -62,6 +62,7 @@ next: {title: 07 访问令牌与 SDK, url: /07-tokens/}
 - 支持与配置项相同的类型（string / int / float / bool / json / array / secret）
 - **secret 共享项**需要主密钥；SDK 快照恒脱敏（`***`），渲染端点 `/config` 对项目令牌请求解密返回（与配置项 secret 一致，见 [08 §8.4]({{ site.baseurl }}/08-curl/)）
 - 描述字段（≤200 字节）仅作助记，不进入渲染输出
+- **共享字段可作为字符串模板引用源**：绑定项按项目字段名被 `{key}`/`{group/key}` 引用，也可在无同名项目字段时直接 `{shared_key}` 引用已发布共享项；共享 string 值本身可含 `{field}` 模板，在消费分支上下文解析并随 Auto/Manual 级联重算。详见 [10 字段引用装配]({{ site.baseurl }}/10-interpolation/)
 
 ## 下一步
 

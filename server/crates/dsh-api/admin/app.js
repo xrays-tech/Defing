@@ -1109,7 +1109,7 @@ function draftStructRowHtml(g, it, v, av, hasActive) {
       S.draftText[g.name + '/' + it.key] = sval;
       ctl = `<textarea class="in mono draft-in" rows="3" ${common} data-text-key="${esc(g.name + '/' + it.key)}" data-ty="string" spellcheck="false"></textarea>`;
     } else {
-      ctl = `<input class="in draft-in" ${common} data-ty="string" value="${esc(sval)}">`;
+      ctl = `<input class="in draft-in" ${common} data-ty="string" value="${esc(sval)}" placeholder="字符串值（可用 {field} / {group/field} 引用其他字段）">`;
     }
   }
   // fill-from-branch：非共享行输入控件右侧水平对齐「从其他分支取值填充」图标
@@ -1302,6 +1302,20 @@ function valueControlHtml(ty, id) {
   if (ty === 'secret') return `<input type="password" ${base} placeholder="输入明文，由服务端加密存储" autocomplete="new-password">`;
   return `<input ${base} placeholder="字符串值">`;
 }
+
+actions.previewDraft = async function (el) {
+  if (!S.project || !S.branch) return toast('请先选择项目与分支', 'err');
+  await withBusy(el, async () => {
+    try {
+      const r = await j('POST', `/api/v1/projects/${S.project}/branches/${S.branch}/preview`, {});
+      const lines = [];
+      if (r.errors && r.errors.length) lines.push('错误：\n' + r.errors.join('\n'));
+      if (r.warnings && r.warnings.length) lines.push('警告：\n' + r.warnings.join('\n'));
+      lines.push('装配结果（secret 已掩码）：\n' + JSON.stringify(r.groups || {}, null, 2));
+      showErrorModal(lines.join('\n\n'), '装配预览（未发布，不落库）');
+    } catch (e) { if (!e.expired) toast(e.message, 'err'); }
+  });
+};
 
 actions.saveDraft = async function (el) {
   const updates = [];

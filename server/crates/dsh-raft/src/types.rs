@@ -32,6 +32,9 @@ impl std::fmt::Display for NodeInfo {
 pub struct WriteAck {
     pub version: u64,
     pub events: Vec<dsh_core::model::PublishEvent>,
+    /// Warn 策略发布告警（瞬态，不落库/不进日志；serde default 兼容旧响应）。
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 // 客户端写响应：WriteAck（版本 + 事件）。

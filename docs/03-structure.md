@@ -34,6 +34,7 @@ next: {title: 04 草稿与发布, url: /04-draft/}
 
 - **required**：发布前该配置项必须有值，否则发布被拦截（校验策略可改为 `warn` 仅警告）
 - **secret**：值加密存储（AES-256-GCM 信封加密）；SDK 快照（`/snapshot`、gRPC）恒脱敏为 `***`；渲染端点 `/config` 对**携带项目访问令牌**的请求默认解密返回真值（构建脚本取用，记录 `config_reveal` 审计），管理面预览勾选「明文显示」同样解密并审计
+- **字符串模板引用**：`string` 字段值可用 `{field_name}` / `{group/key}` 引用其他字段与已发布共享项（如 `http://{BASE_URL}:{PORT}/{PATH}`），发布时自动装配；secret 不可被引用。详见 [10 字段引用装配]({{ site.baseurl }}/10-interpolation/)
 
 ## 3.3 共享引用
 

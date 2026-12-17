@@ -264,6 +264,30 @@
           "type": "boolean",
           "default": false,
           "description": "绑定是否有未发布的变更（发布守卫/级联判定）"
+        },
+        "dependencies_dirty": {
+          "type": "boolean",
+          "default": false,
+          "description": "共享 Manual 更新后依赖模板的分支待重算标记"
+        }
+      }
+    },
+    "TemplateLayer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "templates": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          },
+          "description": "group → key → 原始模板文本（稀疏）"
+        },
+        "refs_shared": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "模板实际引用的已发布共享 key 集合"
         }
       }
     },

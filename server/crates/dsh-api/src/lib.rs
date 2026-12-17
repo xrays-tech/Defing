@@ -1204,6 +1204,7 @@ async fn publish_structure(
         .iter()
         .map(|(b, v)| serde_json::json!({ "branch": b, "version": v }))
         .collect::<Vec<_>>();
+    let warnings = outcome.warnings.clone();
     app.audit
         .append(
             "structure_publish",
@@ -1215,9 +1216,11 @@ async fn publish_structure(
             &principal_op(&principal),
         )
         .await;
-    Ok(Json(
-        serde_json::json!({ "affected_branches": affected, "request_id": rid }),
-    ))
+    Ok(Json(serde_json::json!({
+        "affected_branches": affected,
+        "warnings": warnings,
+        "request_id": rid,
+    })))
 }
 
 async fn update_draft(
@@ -1373,7 +1376,7 @@ async fn gray_publish_branch(
     Json(req): Json<GrayPublishReq>,
 ) -> ApiResult<serde_json::Value> {
     let rid = req.request_id.unwrap_or_else(new_request_id);
-    let events = app
+    let (events, warnings) = app
         .publish
         .gray_publish(
             &ProjectId(pid.clone()),
@@ -1412,6 +1415,7 @@ async fn gray_publish_branch(
         "gray_rule": gray_rule,
         "active_version": active_version,
         "event_gray": events.first().map(|e| e.gray).unwrap_or(false),
+        "warnings": warnings,
         "request_id": rid,
     })))
 }
@@ -2188,6 +2192,7 @@ async fn publish_shared(
     Ok(Json(serde_json::json!({
         "version": max_version,
         "affected": affected,
+        "warnings": outcome.warnings,
         "request_id": rid,
     })))
 }
@@ -2323,6 +2328,43 @@ async fn admin_config(
         groups: plain_groups(&groups),
         gray: false, // 管理面 reveal：稳定路径（G3/D28 不 resolve）
     }))
+}
+
+/// 草稿预览（POST /api/v1/projects/{p}/branches/{b}/preview）：纯读、不写状态机；
+/// 按当前草稿 + 已发布共享物化，secret 恒掩码（不提供 reveal），返回诊断供 UI/发布前检查。
+async fn preview_branch(
+    State(app): State<ApiState>,
+    AxumPath((pid, branch)): AxumPath<(String, String)>,
+) -> ApiResult<serde_json::Value> {
+    app.linearized_read().await?;
+    let out = {
+        let sm = app.sm.read().map_err(lock_err)?;
+        sm.preview_branch(&ProjectId(pid.clone()), &BranchName(branch.clone()))
+            .map_err(ApiError::from)?
+    };
+    let mut groups_json = serde_json::Map::new();
+    for (g, items) in &out.groups {
+        let mut m = serde_json::Map::new();
+        for (k, v) in items {
+            let vj = match v {
+                dsh_core::model::Value::Secret(_) => {
+                    serde_json::json!({ "type": "string", "str_value": "***", "masked": true })
+                }
+                other => serde_json::json!(other),
+            };
+            m.insert(k.clone(), vj);
+        }
+        groups_json.insert(g.clone(), serde_json::Value::Object(m));
+    }
+    Ok(Json(serde_json::json!({
+        "project": pid,
+        "branch": branch,
+        "structure_version": out.structure_version,
+        "groups": serde_json::Value::Object(groups_json),
+        "errors": out.errors,
+        "warnings": out.warnings,
+        "diagnostics": out.diagnostics,
+    })))
 }
 
 // ---------------- 项目管理员账号管理（§5，超级管理员专用；中间件已对 PA/GA 拒绝 /admins 路径）----------------
@@ -5438,6 +5480,10 @@ pub fn build_router(app: ApiState) -> Router {
             get(get_published_structure),
         )
         .route("/api/v1/projects/{p}/branches/{b}/draft", put(update_draft))
+        .route(
+            "/api/v1/projects/{p}/branches/{b}/preview",
+            post(preview_branch),
+        )
         .route("/api/v1/projects/{p}/branches/{b}/publish", post(publish))
         .route("/api/v1/projects/{p}/branches/{b}/rollback", post(rollback))
         .route(

@@ -31,3 +31,5 @@ guides:
     url: /08-curl/
   - title: 09 管理员与审计
     url: /09-admin/
+  - title: 10 字段引用装配
+    url: /10-interpolation/

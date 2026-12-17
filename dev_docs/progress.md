@@ -429,3 +429,32 @@ T3 分支隔离、T4 不存在项目 404 guard；`dsh-api/tests/http_project_del
 **运维注意**：① 混合版本集群对同一条删除命令的 apply 结果不同且无状态哈希校验 → **先全集群升级，再删除同前缀名字**；
 ② 历史误删不可自动恢复，重建同名项目前须恢复/清理孤儿 `adm/pa`、`tok` 记录（旧凭据否则可复活）。
 详见计划 `dev_docs/aegis/plans/2026-11-13-project-delete-prefix-isolation.md` 与 deployment-guide §10/§11。
+
+
+## 功能：字符串字段引用装配（{field_name}）✅ 完成（全部验证通过）
+
+> 需求：凡是 string 类型字段都可用 `{field_name}` 引用项目内字段/共享字段（如 `http://{BASE_URL}:{PORT}/{PATH}`），发布后在所有输出具体配置的入口自动装配最新值。
+> 方案流程：5 份并行方案（`dev_docs/field-interpolation/proposal-1..5.md`）→ oracle 评估选最优 `proposal-1`（发布时物化派）→ 交叉验证门禁 PASS 并回填 BLK-1/BLK-2/NB-1/NB-2（`dev_docs/field-interpolation/final-plan.md`、`oracle-evaluation.md`、`oracle-cross-review.md`）。
+
+**交付物**
+- **解析核心**（`server/crates/dsh-core/src/interpolate.rs`）：激活式词法（无合法候选 token 整串字面量；`{{`/`}}` 转义；兼容 JSON 与外部模板语法）；命名空间当前组 → 全项目唯一 → 多候选歧义 → 已发布共享 key（直接引用）；支持 `{group/key}`；类型转换 string/int/float/bool/json/array；secret 一律禁止引用（硬错误）；环/自引用/语法为硬错误（Warn 不降级）；深度 16 / 引用数 256 / 单值 64KiB / 分支 4MiB 限额；纯函数、BTree 确定性。
+- **发布时物化与 raw 模板层**（`state.rs`/`keys.rs`/`model.rs`）：`p/{p}/b/{b}/raw/{v}`、`gray-raw/{seq}` 稀疏模板旁路；草稿发布/灰度/共享 Auto 级联统一物化；快照存最终值，所有输出入口（snapshot、四格式 /config、gRPC、SSE watch、Admin、SDK、CLI/导出）零解析天然一致。
+- **共享字段**：绑定槽位与直接 `{shared_key}` 均支持；共享 string 值可含模板并在消费分支上下文解析；Auto 级联按分支去重**每分支单版本**、同步刷新活跃灰度快照并补发 gray=true 事件；Manual 标记 `dependencies_dirty`，空草稿再次发布也能以 active+raw 重算；共享删除守卫覆盖绑定 ∪ 模板 `refs_shared`；共享草稿删除改走 pending，Block 失败原子不丢草稿。
+- **生命周期与兼容**：回滚复制目标快照+raw；灰度转正/下量/结构发布同步搬运 raw（结构发布含前向校验 + gray-raw 前移）；版本裁剪同步删 raw；raw 位于分支子树内随分支/项目删除自动回收；旧版本无 raw 视为字面量；proto/snapshot 形状零变化；storage schema 增量 TemplateLayer/dependencies_dirty；openapi 增 preview 路径与 warnings/422 说明。
+- **API/UI/策略**：新增 `POST /api/v1/projects/{p}/branches/{b}/preview`（管理会话鉴权、linearized 读、secret 恒掩码、纯读）；warnings 通过 StateMachine 瞬态 last_warnings → WriteAck/WriteOutcome 透传（修复 Warn 发布后重算垃圾告警），发布/灰度/结构/共享响应均返回；Admin 草稿页加「预览装配」按钮与字符串字段语法提示。
+- **文档**：新增 `docs/10-interpolation.md`；更新 `docs/03-structure.md`、`docs/06-shared.md`、`docs/_config.yml`、`docs/README.md`。
+- **测试**：`interpolate.rs` 单测（激活词法/转义/类型/共享/secret/环/歧义/语法）；`dsh-api/tests/http_interpolation.rs`（发布物化/预览/422 诊断/共享直接引用级联/删除守卫）；新增 `scripts/interpolation-demo.sh`（Block/Auto 全链路：基础装配、四格式、预览、secret 明文+密文泄漏扫描、负例 422、共享 Auto 单版本级联+灰度刷新、回滚、watch changes、admin raw 层检查、重启持久化；Manual+Warn 第二实例）并接入 `.github/workflows/ci.yml` e2e job。
+
+**验证结果（全部通过）**
+| 检查 | 结果 |
+|------|------|
+| cargo fmt --all -- --check | ✅ 干净 |
+| cargo clippy --all-targets --all-features -- -D warnings | ✅ 零警告 |
+| cargo test --workspace | ✅ 全绿（exit 0） |
+| ./scripts/check-contracts.sh | ✅ ALL CONTRACTS OK |
+| BIN=... bash scripts/interpolation-demo.sh | ✅ ALL INTERPOLATION DEMO OK |
+| BIN=... bash scripts/dev-single-demo.sh（回归） | ✅ OK |
+| BIN=... bash scripts/g1-policy-demo.sh（回归） | ✅ OK |
+
+**运维注意**：① 混合版本集群节点对同一条发布命令的解析结果不同（旧节点不识别模板），启用模板前须全集群升级；② “最新值”语义为发布时物化（共享 Auto 级联自动推进；Manual 需分支再发布；源字段改动需重新发布）；③ 旧版本快照不回溯解析，历史字面花括号保持原样，新发布若含字面 `{x}` 请按 `{{x}}` 转义。
+

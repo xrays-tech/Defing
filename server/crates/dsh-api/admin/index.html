@@ -163,9 +163,10 @@
               <span class="badge" id="draft-rev-badge" title="草稿修订号（乐观锁）">草稿 <span class="mono" id="draft-rev">r0</span></span>
               <span class="badge warn hidden" id="draft-unsaved" title="当前界面有未保存的修改，先「保存草稿」再发布">未保存</span>
               <span class="badge acc hidden" id="draft-unpublished" title="已保存但未发布的草稿值数量">草稿未发布</span>
+              <button type="button" class="btn ghost" data-act="previewDraft" title="按当前草稿与最新已发布共享项试算 {field} 引用"><svg class="ic"><use href="#i-eye"/></svg>预览装配</button>
               <button type="button" class="btn" data-act="saveDraft">保存草稿</button>
               <button type="button" class="btn primary" data-act="doPublish"><svg class="ic"><use href="#i-up"/></svg>发布版本</button>
-              <span class="hint">发布后，订阅该分支的客户端将收到变更事件</span>
+              <span class="hint">字符串字段可用 <code class="mono">{field}</code> 引用其他字段/共享项，发布后自动装配；发布后订阅客户端将收到变更事件</span>
             </div>
           </div>
 
@@ -371,6 +372,7 @@
                 <label for="sh-value">值</label>
                 <div id="sh-value-wrap"></div>
                 <p class="hint" id="sh-value-hint"></p>
+                <p class="hint">string 值可写 <code class="mono">{field}</code> 模板：在引用它的分支上下文解析（secret 不可被引用）。</p>
               </div>
               <div id="sh-err" class="field-err hidden"></div>
               <div class="row" style="gap:10px;align-items:center">

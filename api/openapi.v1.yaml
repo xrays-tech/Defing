@@ -339,6 +339,29 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/DraftBody' }
         '422': { $ref: '#/components/responses/ValidationFailed' }
+  /api/v1/projects/{p}/branches/{b}/preview:
+    post:
+      summary: 草稿预览装配（纯读；按当前草稿+已发布共享物化 {field} 引用；secret 恒掩码）
+      parameters:
+        - { $ref: '#/components/parameters/ProjectPath' }
+        - { $ref: '#/components/parameters/BranchPath' }
+      responses:
+        '200':
+          description: 预览结果（含 errors/warnings/diagnostics，不写 draft_rev/版本/事件）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  project: { type: string }
+                  branch: { type: string }
+                  structure_version: { type: integer, format: int64 }
+                  groups: { type: object, additionalProperties: true }
+                  errors: { type: array, items: { type: string } }
+                  warnings: { type: array, items: { type: string } }
+                  diagnostics: { type: array, items: { type: object, additionalProperties: true } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
   /api/v1/projects/{p}/branches/{b}/publish:
     post:
       summary: 发布分支版本（原子；幂等键防重复）
@@ -1062,7 +1085,7 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorBody' }
     PublishBlocked:
-      description: 完整性校验阻断发布（ERR_PUBLISH_BLOCKED，detail 携带明细）
+      description: 完整性校验/模板引用阻断发布（ERR_PUBLISH_BLOCKED，HTTP 422，detail.errors 字符串数组 + detail.diagnostics 结构化诊断）
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorBody' }
@@ -1247,6 +1270,10 @@ components:
         changes:
           type: array
           items: { $ref: '#/components/schemas/Change' }
+        warnings:
+          type: array
+          items: { type: string }
+          description: Warn 策略下 apply 透传的告警
         request_id: { type: string }
     Version:
       type: object
@@ -1308,6 +1335,9 @@ components:
         gray_rule: { $ref: '#/components/schemas/GrayRule' }
         active_version: { type: integer, format: int64 }
         event_gray: { type: boolean }
+        warnings:
+          type: array
+          items: { type: string }
         request_id: { type: string }
     GrayStatus:
       type: object
@@ -1391,6 +1421,9 @@ components:
               project: { type: string }
               branch: { type: string }
               new_version: { type: integer, format: int64 }
+        warnings:
+          type: array
+          items: { type: string }
     AuditEntry:
       type: object
       properties:

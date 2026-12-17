@@ -93,6 +93,25 @@ pub fn gray_snap_key(id: &ProjectId, branch: &BranchName, seq: u64) -> String {
         branch.as_str()
     )
 }
+/// 版本级稀疏模板旁路：p/{pid}/b/{branch}/raw/{version}（仅含模板时写入；位于分支子树内，
+/// 分支/项目删除自动回收；不干扰 version_history 的 /v/ 扫描）。
+pub const K_RAW: &str = "/raw/";
+pub fn raw_snapshot_key(id: &ProjectId, branch: &BranchName, no: u64) -> String {
+    format!(
+        "{K_PROJECT}{}{K_BRANCH}{}{K_RAW}{no}",
+        id.as_str(),
+        branch.as_str()
+    )
+}
+/// 灰度模板旁路：p/{pid}/b/{branch}/gray-raw/{seq}（与 gray-snap 同生命周期）。
+pub const K_GRAY_RAW: &str = "/gray-raw/";
+pub fn gray_raw_key(id: &ProjectId, branch: &BranchName, seq: u64) -> String {
+    format!(
+        "{K_PROJECT}{}{K_BRANCH}{}{K_GRAY_RAW}{seq}",
+        id.as_str(),
+        branch.as_str()
+    )
+}
 /// 分支子树扫描前缀：`p/{id}/b/{branch}/`（含尾部分隔符，理由同 `project_prefix`：
 /// 删除分支 dev 不得命中 dev2 / dev-beta）。
 pub fn branch_prefix(id: &ProjectId, branch: &BranchName) -> String {
@@ -176,6 +195,14 @@ mod tests {
         assert_eq!(
             gray_snap_key(&id, &b, 12),
             "p/order-service/b/prod/gray-snap/12"
+        );
+        assert_eq!(
+            raw_snapshot_key(&id, &b, 12),
+            "p/order-service/b/prod/raw/12"
+        );
+        assert_eq!(
+            gray_raw_key(&id, &b, 3),
+            "p/order-service/b/prod/gray-raw/3"
         );
         assert_eq!(global_admin_key("alice"), "adm/ga/alice");
         assert_eq!(ga_session_prefix("alice"), "sess/ga/alice/");

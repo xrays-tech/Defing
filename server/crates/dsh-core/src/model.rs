@@ -2,7 +2,7 @@
 //! 所有实体派生 serde，作为 Raft 状态机持久化的序列化格式。
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// 项目 ID（slug 形式，全局唯一）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -291,6 +291,9 @@ pub struct BranchState {
     /// 值草稿用「非空」判定，绑定必须跨发布持久化，故用脏标记区分「有无待发布变更」。
     #[serde(default)]
     pub bindings_dirty: bool,
+    /// 共享 Manual 发布后，依赖该共享项的分支待重算标记（允许空草稿再次发布物化）。
+    #[serde(default)]
+    pub dependencies_dirty: bool,
 }
 
 impl BranchState {
@@ -305,7 +308,24 @@ impl BranchState {
             gray_rule: None,
             shared_bindings: BTreeMap::new(),
             bindings_dirty: false,
+            dependencies_dirty: false,
         }
+    }
+}
+
+/// 版本级稀疏模板旁路（p/{p}/b/{b}/raw/{v} 与 gray-raw/{seq}）。
+/// 只保存激活为模板的 string 槽位原始文本；refs_shared 记录模板实际引用的已发布共享 key（影响面计算）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateLayer {
+    #[serde(default)]
+    pub templates: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    pub refs_shared: BTreeSet<String>,
+}
+
+impl TemplateLayer {
+    pub fn is_empty(&self) -> bool {
+        self.templates.values().all(BTreeMap::is_empty) && self.refs_shared.is_empty()
     }
 }
 

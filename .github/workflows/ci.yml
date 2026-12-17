@@ -206,6 +206,10 @@ jobs:
         env:
           BIN: ${{ github.workspace }}/server/target/debug/defing
         run: ./scripts/gray-obs-demo.sh
+      - name: interpolation demo (字段引用装配)
+        env:
+          BIN: ${{ github.workspace }}/server/target/debug/defing
+        run: ./scripts/interpolation-demo.sh
 
   # stage 8: 基准冒烟（结果归档，不 gate 合并）
   bench:

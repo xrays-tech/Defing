@@ -2,7 +2,7 @@
 //! 约定：apply 不读墙钟/不 IO/不日志（D16）；时间戳由调用方注入 now_ms。
 //! M1 范围：项目/分支 CRUD、结构草稿与结构发布、值草稿、值发布、GetConfig（版本快照全量存储）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::command::Command;
 use crate::diff::compute_diff;
 use crate::error::{Error, ErrorKind};
+use crate::interpolate;
 use crate::keys::*;
 use crate::limits::*;
 use crate::model::*;
@@ -33,6 +34,16 @@ pub struct ConfigSnapshot {
     pub gray: bool,
 }
 
+/// 草稿预览结果（纯读；secret 由 API 层统一掩码）。
+#[derive(Debug, Clone)]
+pub struct PreviewOutcome {
+    pub structure_version: u64,
+    pub groups: SnapshotMap,
+    pub diagnostics: Vec<interpolate::InterpDiagnostic>,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
 /// 客户端身份（G2 灰度解析输入；G3 数据面由 HTTP 头/gRPC 字段/对端地址注入）。
 /// D18：instance_id 优先（容器重建不变）> labels > IP（兜底）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -54,6 +65,21 @@ pub enum ResolvedVersion {
 /// 版本存储 checkpoint 间隔（perf 方案② D3）：每 N 版本存 full 快照，其余存 diff。
 /// 与 design-modules/04-publish.md §8 一致；改小可降低重建成本但增加存储，改大反之。
 pub const CHECKPOINT_INTERVAL: u64 = 100;
+
+/// 物化来源：草稿（正常发布/灰度）或活动版本基底（共享级联/Manual 空草稿重算）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaterializeSource {
+    Draft,
+    Active,
+}
+
+struct MaterializeCollected {
+    values: SnapshotMap,
+    layer: TemplateLayer,
+    errors: Vec<String>,
+    diagnostics: Vec<interpolate::InterpDiagnostic>,
+    hard_failed: bool,
+}
 
 /// apply 结果：成功产出的事件列表（确定性副作用，供 watch 扇出）。
 pub type ApplyOutcome = Result<Vec<PublishEvent>, Error>;
@@ -115,6 +141,8 @@ pub struct StateMachine {
     /// 命令级写缓冲（perf 方案①：apply 期间收集写操作，命令末统一 write_batch 单事务提交）。
     /// apply 开始清空、命令成功 flush、失败 abort。非 apply 路径（快照安装/后台任务）不使用。
     pending_ops: Vec<PendingOp>,
+    /// 最近一次成功 apply 的发布告警（Warn 策略）；瞬态不落库，由写路径透传到响应。
+    last_warnings: Vec<String>,
 }
 
 /// `StateMachine::dump_batches` 的分页迭代器（P4c0）。
@@ -160,7 +188,17 @@ impl StateMachine {
         Self {
             store,
             pending_ops: Vec::new(),
+            last_warnings: Vec::new(),
         }
+    }
+
+    /// 取走最近一次 apply 的告警（清空瞬态，避免污染后续命令/读请求）。
+    pub fn take_last_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.last_warnings)
+    }
+
+    pub fn last_warnings(&self) -> Vec<String> {
+        self.last_warnings.clone()
     }
 
     // ---------------- 命令级写缓冲（perf 方案①） ----------------
@@ -283,6 +321,74 @@ impl StateMachine {
         branch: &BranchName,
     ) -> Result<Option<BranchState>, Error> {
         self.load_merged(&branch_state_key(id, branch))
+    }
+
+    fn read_raw_layer(
+        &self,
+        id: &ProjectId,
+        branch: &BranchName,
+        version: u64,
+    ) -> Result<TemplateLayer, Error> {
+        let key = raw_snapshot_key(id, branch, version);
+        match self.get_merged(key.as_bytes())? {
+            Some(raw) => serde_json::from_slice(&raw)
+                .map_err(|e| Error::internal(format!("corrupt raw layer {key}: {e}"))),
+            None => Ok(TemplateLayer::default()),
+        }
+    }
+
+    fn read_gray_raw_layer(
+        &self,
+        id: &ProjectId,
+        branch: &BranchName,
+        seq: u64,
+    ) -> Result<TemplateLayer, Error> {
+        let key = gray_raw_key(id, branch, seq);
+        match self.get_merged(key.as_bytes())? {
+            Some(raw) => serde_json::from_slice(&raw)
+                .map_err(|e| Error::internal(format!("corrupt gray raw layer {key}: {e}"))),
+            None => Ok(TemplateLayer::default()),
+        }
+    }
+
+    fn save_raw_layer_pending(
+        &mut self,
+        id: &ProjectId,
+        branch: &BranchName,
+        version: u64,
+        layer: &TemplateLayer,
+    ) -> Result<(), Error> {
+        let key = raw_snapshot_key(id, branch, version);
+        if layer.is_empty() {
+            self.delete_pending(key.as_bytes())?;
+        } else {
+            self.save_pending(&key, layer)?;
+        }
+        Ok(())
+    }
+
+    fn save_gray_raw_pending(
+        &mut self,
+        id: &ProjectId,
+        branch: &BranchName,
+        seq: u64,
+        layer: &TemplateLayer,
+    ) -> Result<(), Error> {
+        let key = gray_raw_key(id, branch, seq);
+        if layer.is_empty() {
+            self.delete_pending(key.as_bytes())?;
+        } else {
+            self.save_pending(&key, layer)?;
+        }
+        Ok(())
+    }
+
+    fn shared_published_map(&self) -> Result<BTreeMap<String, SharedItem>, Error> {
+        Ok(self
+            .list_shared_published()?
+            .into_iter()
+            .map(|s| (s.key.clone(), s))
+            .collect())
     }
 
     /// 读取当前活动会话（I7；无会话返回 None）。
@@ -790,9 +896,84 @@ impl StateMachine {
                 .delete(snapshot_key(project, branch, no).as_bytes())?;
             self.store
                 .delete(diff_key(project, branch, no).as_bytes())?;
+            self.store
+                .delete(raw_snapshot_key(project, branch, no).as_bytes())?;
             removed += 1;
         }
         Ok(removed)
+    }
+
+    /// 草稿预览（POST /api/v1/projects/{p}/branches/{b}/preview）：纯读，不写 draft_rev/版本/事件。
+    pub fn preview_branch(
+        &self,
+        id: &ProjectId,
+        branch: &BranchName,
+    ) -> Result<PreviewOutcome, Error> {
+        let st = self
+            .get_branch_state(id, branch)?
+            .ok_or_else(|| Error::not_found(format!("branch {branch} of {id}")))?;
+        let structure = self.get_structure(id)?.unwrap_or(Structure {
+            version: 0,
+            groups: vec![],
+        });
+        let old = if st.active_version == 0 {
+            SnapshotMap::new()
+        } else {
+            self.snapshot_of(id, branch, st.active_version)?
+        };
+        let old_raw = if st.active_version == 0 {
+            TemplateLayer::default()
+        } else {
+            self.read_raw_layer(id, branch, st.active_version)?
+        };
+        let source = if st.value_draft.is_empty()
+            && !st.bindings_dirty
+            && !st.dependencies_dirty
+            && st.active_version > 0
+        {
+            MaterializeSource::Active
+        } else {
+            MaterializeSource::Draft
+        };
+        let collected = self.collect_materialized(&st, &structure, &old, &old_raw, source)?;
+        let mut errors = collected.errors;
+        // Active 预览（无草稿时）也按当前活动值做必填校验，便于发现缺失项
+        if source == MaterializeSource::Active {
+            let draft_map: BTreeMap<String, BTreeMap<String, DraftValue>> = old
+                .iter()
+                .map(|(g, items)| {
+                    (
+                        g.clone(),
+                        items
+                            .iter()
+                            .map(|(k, v)| {
+                                (
+                                    k.clone(),
+                                    DraftValue {
+                                        value: v.clone(),
+                                        updated_at: 0,
+                                    },
+                                )
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            errors.extend(validator::validate_publish(&draft_map, &structure));
+        }
+        let warnings = collected
+            .diagnostics
+            .iter()
+            .filter(|d| !d.is_hard())
+            .map(interpolate::InterpDiagnostic::to_error_string)
+            .collect();
+        Ok(PreviewOutcome {
+            structure_version: structure.version,
+            groups: collected.values,
+            diagnostics: collected.diagnostics,
+            errors,
+            warnings,
+        })
     }
 
     /// GetConfig：version=0 取活动版本（稳定路径；灰度解析见 [`Self::get_config_resolved`]）。
@@ -1050,6 +1231,7 @@ impl StateMachine {
     /// 失败时 abort（pending 清空，无部分写）；成功时 flush（一次 fsync）。
     pub fn apply(&mut self, cmd: &Command, now_ms: i64) -> ApplyOutcome {
         self.pending_ops.clear();
+        self.last_warnings.clear();
         let result = self.apply_inner(cmd, now_ms);
         match result {
             Ok(events) => {
@@ -1617,6 +1799,7 @@ impl StateMachine {
                 )));
             }
             let snap = self.snapshot_of(id, src, src_state.active_version)?;
+            let src_raw = self.read_raw_layer(id, src, src_state.active_version)?;
             // 跳过结构标记 shared=true 的 item（避免物化值变成引用项本地草稿）；
             // 继承源分支的共享引用绑定（设计 shared-ref-branch-scope §4.8）
             let shared_items: std::collections::HashSet<(String, String)> = structure
@@ -1636,10 +1819,16 @@ impl StateMachine {
                         .into_iter()
                         .filter(|(k, _)| !shared_items.contains(&(g.clone(), k.clone())))
                         .map(|(k, v)| {
+                            // 克隆分支保留源分支原始模板（否则会把已装配结果误当字面量固化）
+                            let value = match src_raw.templates.get(&g).and_then(|row| row.get(&k))
+                            {
+                                Some(raw) => Value::String(raw.clone()),
+                                None => v,
+                            };
                             (
                                 k,
                                 DraftValue {
-                                    value: v,
+                                    value,
                                     updated_at: now_ms,
                                 },
                             )
@@ -1745,6 +1934,8 @@ impl StateMachine {
             groups: draft.groups.clone(),
         };
         let mut events = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let shared_map = self.shared_published_map()?;
         let branches = self.list_branches(id)?;
         for branch in &branches {
             let mut st = self
@@ -1760,6 +1951,27 @@ impl StateMachine {
             } else {
                 self.snapshot_of(id, branch, st.active_version)?
             };
+            let old_raw = if st.active_version == 0 {
+                TemplateLayer::default()
+            } else {
+                self.read_raw_layer(id, branch, st.active_version)?
+            };
+            // NB-1：结构发布前向校验（不重算值；Block 拒绝悬空/歧义/环/secret 引用）
+            let checked =
+                interpolate::resolve_snapshot(&new_structure, &values, &old_raw, &shared_map);
+            if checked.hard_failed()
+                || (!checked.diagnostics.is_empty() && policy == PublishPolicy::Block)
+            {
+                return Err(Error::publish_blocked(serde_json::json!({
+                    "errors": checked.error_strings(),
+                    "diagnostics": checked.diagnostics,
+                    "branch": branch.as_str(),
+                })));
+            }
+            if policy == PublishPolicy::Warn {
+                warnings.extend(checked.warning_strings());
+            }
+            let new_raw = checked.layer;
             let mut record = VersionRecord {
                 no: vno,
                 structure_version: new_structure.version,
@@ -1775,6 +1987,7 @@ impl StateMachine {
             };
             // 结构发布值不变：old==values==new → diff 恒空（checkpoint 规则仍按 vno）
             self.write_version_snapshot(id, branch, vno, &values, &values, &mut record)?;
+            self.save_raw_layer_pending(id, branch, vno, &new_raw)?;
             st.active_version = vno;
             st.structure_version = new_structure.version;
             // D23：灰度活跃 → 灰度快照同步 bump（内容不变、序号前移；structure_version
@@ -1782,9 +1995,31 @@ impl StateMachine {
             if st.gray_seq > 0 {
                 let old_gray_seq = st.gray_seq;
                 let gray_snap = self.gray_snapshot_of(id, branch, old_gray_seq)?;
+                let old_gray_raw = self.read_gray_raw_layer(id, branch, old_gray_seq)?;
+                let gray_checked = interpolate::resolve_snapshot(
+                    &new_structure,
+                    &gray_snap,
+                    &old_gray_raw,
+                    &shared_map,
+                );
+                if gray_checked.hard_failed()
+                    || (!gray_checked.diagnostics.is_empty() && policy == PublishPolicy::Block)
+                {
+                    return Err(Error::publish_blocked(serde_json::json!({
+                        "errors": gray_checked.error_strings(),
+                        "diagnostics": gray_checked.diagnostics,
+                        "branch": branch.as_str(),
+                        "gray": true,
+                    })));
+                }
+                if policy == PublishPolicy::Warn {
+                    warnings.extend(gray_checked.warning_strings());
+                }
                 self.save_pending(&gray_snap_key(id, branch, gray_next), &gray_snap)?;
-                // 回收：旧灰度快照键（序号前移后旧键不再引用）
+                self.save_gray_raw_pending(id, branch, gray_next, &gray_checked.layer)?;
+                // 回收：旧灰度快照/raw 键（序号前移后旧键不再引用）
                 self.delete_pending(gray_snap_key(id, branch, old_gray_seq).as_bytes())?;
+                self.delete_pending(gray_raw_key(id, branch, old_gray_seq).as_bytes())?;
                 st.gray_seq = gray_next;
             }
             // D14：清理结构发布后不存在的 item 草稿值
@@ -1854,6 +2089,9 @@ impl StateMachine {
         }
         self.save_pending(&struct_key(id), &new_structure)?;
         self.delete_pending(struct_draft_key(id).as_bytes())?;
+        if !warnings.is_empty() {
+            self.last_warnings = warnings;
+        }
         Ok(events)
     }
 
@@ -2008,55 +2246,81 @@ impl StateMachine {
         Ok(vec![])
     }
 
-    /// 物化草稿为已解析快照（apply_publish 与 apply_gray_publish 共用，行为一致）：
-    /// 完整性校验（G1/D35：Block=拒绝 / Warn=仅记录继续）+ 草稿值 + 共享库引用补全。
-    /// 返回 (快照, 校验告警列表——Warn 模式下非空)。
-    fn materialize_resolved(
+    /// 物化结果（发布/灰度/预览共用；不在此处按策略拒绝，由调用方判定）。
+    fn collect_materialized(
         &self,
         st: &BranchState,
         structure: &Structure,
         old: &SnapshotMap,
-        policy: PublishPolicy,
-    ) -> Result<(SnapshotMap, Vec<String>), Error> {
-        // 完整性校验（G1/D35：策略编码进命令——确定性由日志序保证）。
-        // 注意：共享解析（未绑定/悬空/类型失配）产生的 errs 也在本策略判定范围内——
-        // 判定须在完整 errs 收集之后（未绑定是分支级正常态，Block 必须拦住）。
-        let mut draft_map: BTreeMap<String, BTreeMap<String, DraftValue>> = st.value_draft.clone();
-        // secret 保留语义（与草稿页「留空不修改」一致）：草稿未给 secret 新值时，
-        // 沿用已发布快照中的密文，避免每次发布必填 secret 都要重输；非 secret 仍以草稿为完整快照。
-        for g in &structure.groups {
-            for item in &g.items {
-                if item.shared || item.ty != ValueType::Secret {
-                    continue;
+        old_raw: &TemplateLayer,
+        source: MaterializeSource,
+    ) -> Result<MaterializeCollected, Error> {
+        let mut raw = TemplateLayer::default();
+        let mut resolved: SnapshotMap;
+        let mut errs: Vec<String> = Vec::new();
+
+        if source == MaterializeSource::Active {
+            // 共享 Manual 重算：以活动版本已物化值为基底（空草稿绝不清空本地值）。
+            resolved = old.clone();
+            raw = old_raw.clone();
+        } else {
+            let mut draft_map: BTreeMap<String, BTreeMap<String, DraftValue>> =
+                st.value_draft.clone();
+            // secret 保留语义（与草稿页「留空不修改」一致）：草稿未给 secret 新值时，
+            // 沿用已发布快照中的密文，避免每次发布必填 secret 都要重输；非 secret 仍以草稿为完整快照。
+            for g in &structure.groups {
+                for item in &g.items {
+                    if item.shared || item.ty != ValueType::Secret {
+                        continue;
+                    }
+                    if draft_map
+                        .get(&g.name)
+                        .and_then(|m| m.get(&item.key))
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    if let Some(v) = old.get(&g.name).and_then(|m| m.get(&item.key)) {
+                        draft_map.entry(g.name.clone()).or_default().insert(
+                            item.key.clone(),
+                            DraftValue {
+                                value: v.clone(),
+                                updated_at: 0,
+                            },
+                        );
+                    }
                 }
-                if draft_map
-                    .get(&g.name)
-                    .and_then(|m| m.get(&item.key))
-                    .is_some()
-                {
-                    continue;
-                }
-                if let Some(v) = old.get(&g.name).and_then(|m| m.get(&item.key)) {
-                    draft_map.entry(g.name.clone()).or_default().insert(
-                        item.key.clone(),
-                        DraftValue {
-                            value: v.clone(),
-                            updated_at: 0,
-                        },
-                    );
+            }
+            errs.extend(validator::validate_publish(&draft_map, structure));
+            resolved = draft_map
+                .into_iter()
+                .map(|(g, items)| {
+                    let m = items.into_iter().map(|(k, dv)| (k, dv.value)).collect();
+                    (g, m)
+                })
+                .collect();
+            // 草稿路径：本地 string 值即完整来源，含候选引用则记入稀疏 raw 模板层。
+            for g in &structure.groups {
+                for item in &g.items {
+                    if item.shared || item.ty != ValueType::String || item.secret {
+                        continue;
+                    }
+                    if let Some(Value::String(s)) =
+                        resolved.get(&g.name).and_then(|m| m.get(&item.key))
+                    {
+                        if interpolate::contains_reference(s) {
+                            raw.templates
+                                .entry(g.name.clone())
+                                .or_default()
+                                .insert(item.key.clone(), s.clone());
+                        }
+                    }
                 }
             }
         }
-        let mut errs = validator::validate_publish(&draft_map, structure);
 
-        // 物化：草稿值 + 共享引用（引用项只读：值来自本分支 shared_bindings 选定的共享项）
-        let mut resolved: SnapshotMap = draft_map
-            .into_iter()
-            .map(|(g, items)| {
-                let m = items.into_iter().map(|(k, dv)| (k, dv.value)).collect();
-                (g, m)
-            })
-            .collect();
+        // 共享引用补全（引用项只读：值来自本分支 shared_bindings 选定的共享项）
+        let shared_map = self.shared_published_map()?;
         for g in &structure.groups {
             for item in &g.items {
                 if !item.shared {
@@ -2067,12 +2331,13 @@ impl StateMachine {
                     .get(&g.name)
                     .and_then(|m| m.get(&item.key));
                 let Some(rk) = rk else {
-                    errs.push(format!("{}/{}: 未选择引用共享项", g.name, item.key));
+                    if source == MaterializeSource::Draft {
+                        errs.push(format!("{}/{}: 未选择引用共享项", g.name, item.key));
+                    }
                     continue;
                 };
-                match self.get_shared(rk)? {
+                match shared_map.get(rk) {
                     Some(shared) => {
-                        // 防御性类型复查：结构 ty 在绑定后被修改的残留（正常流程不可达，结构发布已清失配绑定）
                         if shared.ty != item.ty {
                             errs.push(format!(
                                 "{}/{}: 共享项 {rk} 类型 {:?} 与结构声明 {:?} 不一致",
@@ -2084,6 +2349,22 @@ impl StateMachine {
                             .entry(g.name.clone())
                             .or_default()
                             .insert(item.key.clone(), shared.value.clone());
+                        let is_tpl = shared.ty == ValueType::String
+                            && !shared.secret
+                            && matches!(&shared.value, Value::String(s) if interpolate::contains_reference(s));
+                        if is_tpl {
+                            if let Value::String(s) = &shared.value {
+                                raw.templates
+                                    .entry(g.name.clone())
+                                    .or_default()
+                                    .insert(item.key.clone(), s.clone());
+                            }
+                        } else if let Some(m) = raw.templates.get_mut(&g.name) {
+                            m.remove(&item.key);
+                            if m.is_empty() {
+                                raw.templates.remove(&g.name);
+                            }
+                        }
                     }
                     None => errs.push(format!(
                         "{}/{}: shared item {rk} 缺失（悬空引用）",
@@ -2092,13 +2373,51 @@ impl StateMachine {
                 }
             }
         }
-        // 策略判定在完整 errs 收集之后（含共享解析错误：未绑定/悬空/类型失配）
-        if !errs.is_empty() && policy == PublishPolicy::Block {
-            return Err(Error::publish_blocked(
-                serde_json::json!({ "errors": errs }),
-            ));
+
+        let outcome = interpolate::resolve_snapshot(structure, &resolved, &raw, &shared_map);
+        let diagnostics = outcome.diagnostics;
+        let hard_failed = diagnostics
+            .iter()
+            .any(interpolate::InterpDiagnostic::is_hard);
+        for d in &diagnostics {
+            errs.push(d.to_error_string());
         }
-        Ok((resolved, errs))
+        Ok(MaterializeCollected {
+            values: outcome.values,
+            layer: outcome.layer,
+            errors: errs,
+            diagnostics,
+            hard_failed,
+        })
+    }
+
+    /// 物化草稿为已解析快照（apply_publish / apply_gray_publish 共用）：
+    /// 完整性校验（G1/D35：Block=拒绝 / Warn=仅记录继续）+ 草稿值 + 共享库引用 + 模板解析。
+    /// 返回 (快照, 模板层, 告警列表——Warn 模式下非空)。
+    fn materialize_resolved(
+        &self,
+        st: &BranchState,
+        structure: &Structure,
+        old: &SnapshotMap,
+        old_raw: &TemplateLayer,
+        source: MaterializeSource,
+        policy: PublishPolicy,
+    ) -> Result<(SnapshotMap, TemplateLayer, Vec<String>), Error> {
+        let collected = self.collect_materialized(st, structure, old, old_raw, source)?;
+        let blocking = collected.hard_failed
+            || (!collected.errors.is_empty() && policy == PublishPolicy::Block);
+        if blocking {
+            return Err(Error::publish_blocked(serde_json::json!({
+                "errors": collected.errors,
+                "diagnostics": collected.diagnostics,
+            })));
+        }
+        let warnings = if policy == PublishPolicy::Warn {
+            collected.errors.clone()
+        } else {
+            Vec::new()
+        };
+        Ok((collected.values, collected.layer, warnings))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2123,18 +2442,30 @@ impl StateMachine {
         if st.last_request_id.as_deref() == Some(request_id) {
             return Ok(vec![]);
         }
-        // 发布守卫：值草稿非空或有未发布的绑定变更（只改绑定的分支也可发布）
-        if st.value_draft.is_empty() && !st.bindings_dirty {
+        // 发布守卫：值草稿非空或有未发布的绑定/共享依赖变更（只改绑定的分支也可发布）
+        if st.value_draft.is_empty() && !st.bindings_dirty && !st.dependencies_dirty {
             return Err(Error::new(ErrorKind::NoDraft, "no pending draft"));
         }
 
-        // 完整性校验 + 物化（草稿值 + 共享库引用）
+        // 完整性校验 + 物化（草稿值 + 共享库引用 + 模板解析）
         let old = if st.active_version == 0 {
             SnapshotMap::new()
         } else {
             self.snapshot_of(id, branch, st.active_version)?
         };
-        let (resolved, _warnings) = self.materialize_resolved(&st, &structure, &old, policy)?;
+        let old_raw = if st.active_version == 0 {
+            TemplateLayer::default()
+        } else {
+            self.read_raw_layer(id, branch, st.active_version)?
+        };
+        let source = if st.value_draft.is_empty() && st.dependencies_dirty {
+            // BLK-2：Manual 共享更新后的空草稿发布，以 active 快照+raw 为基底重算
+            MaterializeSource::Active
+        } else {
+            MaterializeSource::Draft
+        };
+        let (resolved, layer, warnings) =
+            self.materialize_resolved(&st, &structure, &old, &old_raw, source, policy)?;
         let diff = compute_diff(&old, &resolved);
 
         let vno = st.active_version + 1;
@@ -2152,12 +2483,15 @@ impl StateMachine {
             gray: false,
         };
         self.write_version_snapshot(id, branch, vno, &old, &resolved, &mut record)?;
+        self.save_raw_layer_pending(id, branch, vno, &layer)?;
         st.active_version = vno;
         st.last_request_id = Some(request_id.to_string());
         st.value_draft.clear();
         // 绑定常驻分支状态（值草稿清空但绑定不清——shared 项无本地值可清）；发布后脏标记复位
         st.bindings_dirty = false;
+        st.dependencies_dirty = false;
         self.save_pending(&branch_state_key(id, branch), &st)?;
+        self.last_warnings = warnings;
 
         Ok(vec![PublishEvent {
             project: id.clone(),
@@ -2220,6 +2554,8 @@ impl StateMachine {
             gray: false,
         };
         self.write_version_snapshot(project, branch, vno, &old, &snap, &mut record)?;
+        let target_raw = self.read_raw_layer(project, branch, to_version)?;
+        self.save_raw_layer_pending(project, branch, vno, &target_raw)?;
         st.active_version = vno;
         st.last_request_id = Some(request_id.to_string());
         self.save_pending(&branch_state_key(project, branch), &st)?;
@@ -2264,18 +2600,29 @@ impl StateMachine {
         if st.last_request_id.as_deref() == Some(request_id) {
             return Ok(vec![]);
         }
-        // 发布守卫：值草稿非空或有未发布的绑定变更（只改绑定的分支也可发布）
-        if st.value_draft.is_empty() && !st.bindings_dirty {
+        // 发布守卫：值草稿非空或有未发布的绑定/共享依赖变更（只改绑定的分支也可发布）
+        if st.value_draft.is_empty() && !st.bindings_dirty && !st.dependencies_dirty {
             return Err(Error::new(ErrorKind::NoDraft, "no pending draft"));
         }
 
-        // 完整性校验 + 物化（草稿值 + 共享库引用；与普通发布同一路径）
+        // 完整性校验 + 物化（草稿值 + 共享库引用 + 模板解析；与普通发布同一路径）
         let old = if st.active_version == 0 {
             SnapshotMap::new()
         } else {
             self.snapshot_of(id, branch, st.active_version)?
         };
-        let (gray_snap, _warnings) = self.materialize_resolved(&st, &structure, &old, policy)?;
+        let old_raw = if st.active_version == 0 {
+            TemplateLayer::default()
+        } else {
+            self.read_raw_layer(id, branch, st.active_version)?
+        };
+        let source = if st.value_draft.is_empty() && st.dependencies_dirty {
+            MaterializeSource::Active
+        } else {
+            MaterializeSource::Draft
+        };
+        let (gray_snap, gray_layer, warnings) =
+            self.materialize_resolved(&st, &structure, &old, &old_raw, source, policy)?;
         let diff = compute_diff(&old, &gray_snap);
 
         // Q1：独立灰度序号 + 独立前缀（gray-snap/），与 active_version 版本号空间完全隔离
@@ -2283,16 +2630,20 @@ impl StateMachine {
         st.gray_seq += 1;
         let seq = st.gray_seq;
         self.save_pending(&gray_snap_key(id, branch, seq), &gray_snap)?;
+        self.save_gray_raw_pending(id, branch, seq, &gray_layer)?;
         // 回收：旧灰度快照（若有）不再被引用，删除防累积
         if old_seq > 0 {
             self.delete_pending(gray_snap_key(id, branch, old_seq).as_bytes())?;
+            self.delete_pending(gray_raw_key(id, branch, old_seq).as_bytes())?;
         }
         st.gray_rule = Some(rule.clone());
         st.last_request_id = Some(request_id.to_string());
         st.value_draft.clear();
         // 绑定常驻分支状态；发布后脏标记复位
         st.bindings_dirty = false;
+        st.dependencies_dirty = false;
         self.save_pending(&branch_state_key(id, branch), &st)?;
+        self.last_warnings = warnings;
 
         Ok(vec![PublishEvent {
             project: id.clone(),
@@ -2355,8 +2706,11 @@ impl StateMachine {
             gray: true, // 转正版本：重放时还原 gray 事件标记
         };
         self.write_version_snapshot(id, branch, vno, &old, &gray_snap, &mut record)?;
-        // 回收：转正后灰度快照已并入 v/，删除 gray-snap 键
+        let gray_raw = self.read_gray_raw_layer(id, branch, st.gray_seq)?;
+        self.save_raw_layer_pending(id, branch, vno, &gray_raw)?;
+        // 回收：转正后灰度快照已并入 v/，删除 gray-snap / gray-raw 键
         self.delete_pending(gray_snap_key(id, branch, st.gray_seq).as_bytes())?;
+        self.delete_pending(gray_raw_key(id, branch, st.gray_seq).as_bytes())?;
         st.active_version = vno;
         st.gray_seq = 0;
         st.gray_rule = None;
@@ -2400,8 +2754,9 @@ impl StateMachine {
                 "no active gray on branch {branch}"
             )));
         }
-        // 回收：下量后删除灰度快照
+        // 回收：下量后删除灰度快照与灰度 raw 层
         self.delete_pending(gray_snap_key(id, branch, st.gray_seq).as_bytes())?;
+        self.delete_pending(gray_raw_key(id, branch, st.gray_seq).as_bytes())?;
         st.gray_seq = 0;
         st.gray_rule = None;
         st.last_request_id = Some(request_id.to_string());
@@ -2492,13 +2847,15 @@ impl StateMachine {
         now_ms: i64,
         _operator: &str,
         cascade: SharedCascadeMode,
-        _policy: PublishPolicy,
+        policy: PublishPolicy,
     ) -> ApplyOutcome {
         let drafts = self.list_shared_drafts()?;
         if drafts.is_empty() {
             return Err(Error::new(ErrorKind::NoDraft, "no shared draft"));
         }
         let mut events = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut published_keys = Vec::new();
         for item in &drafts {
             let prev = self.get_shared(&item.key)?;
             let version = prev.as_ref().map(|p| p.version).unwrap_or(0) + 1;
@@ -2512,58 +2869,113 @@ impl StateMachine {
                 description: item.description.clone(),
             };
             self.save_pending(&shared_key(&item.key), &published)?;
-            self.store.delete(shared_draft_key(&item.key).as_bytes())?;
-
-            // 级联（G1/D36）：Auto = 绑定该共享项的 (项目, 分支) 版本推进（原子 D15）；
-            // Manual = 只更共享版本，引用分支下次发布时经 materialize_resolved 物化新值。
-            if cascade == SharedCascadeMode::Manual {
-                continue;
-            }
-            // 引用选择在分支 shared_bindings：扫描全项目全分支，收集绑定 == 本 key 的 (project, branch, group, item_key)
-            for (project, branch, group, key) in self.shared_usage(&item.key)? {
-                self.cascade_to_branch(
-                    &project,
-                    &branch,
-                    &group,
-                    &key,
-                    &item.value,
-                    comment,
-                    request_id,
-                    now_ms,
-                    &mut events,
-                )?;
-            }
+            // A2：走 pending 缓冲——后续级联 Block 失败 abort 时草稿不丢
+            self.delete_pending(shared_draft_key(&item.key).as_bytes())?;
+            published_keys.push(item.key.clone());
         }
+        // BLK-1：影响面 = 绑定 ∪ active/gray raw 的 refs_shared（按分支去重）
+        let affected = self.affected_branches_for_keys(&published_keys)?;
+        if cascade == SharedCascadeMode::Manual {
+            // Manual：只推进共享版本；受影响分支标记待重算（空草稿也可再次发布重算）
+            for (project, branch) in affected {
+                let mut st = self
+                    .get_branch_state(&project, &branch)?
+                    .ok_or_else(|| Error::internal("branch state missing"))?;
+                if !st.dependencies_dirty {
+                    st.dependencies_dirty = true;
+                    self.save_pending(&branch_state_key(&project, &branch), &st)?;
+                }
+            }
+            self.last_warnings = warnings;
+            return Ok(events);
+        }
+        // Auto：每个受影响分支只推进一个版本，并刷新活跃灰度快照/raw
+        for (project, branch) in affected {
+            self.recompute_branch_after_shared(
+                &project,
+                &branch,
+                comment,
+                request_id,
+                now_ms,
+                policy,
+                &mut events,
+                &mut warnings,
+            )?;
+        }
+        self.last_warnings = warnings;
         Ok(events)
     }
 
-    /// 级联单个 (项目, 分支, group, key) 的值更新（版本推进 + SharedCascade 事件）。
+    /// 影响分支集合：绑定引用 ∪ active/gray raw 的 refs_shared（BLK-1）。
+    fn affected_branches_for_keys(
+        &self,
+        keys: &[String],
+    ) -> Result<BTreeSet<(ProjectId, BranchName)>, Error> {
+        let keys: BTreeSet<&str> = keys.iter().map(String::as_str).collect();
+        let mut out = BTreeSet::new();
+        for p in self.list_projects()? {
+            for b in self.list_branches(&p.id)? {
+                let Some(st) = self.get_branch_state(&p.id, &b)? else {
+                    continue;
+                };
+                let mut hit = st
+                    .shared_bindings
+                    .values()
+                    .any(|m| m.values().any(|rk| keys.contains(rk.as_str())));
+                if !hit && st.active_version > 0 {
+                    let raw = self.read_raw_layer(&p.id, &b, st.active_version)?;
+                    hit = raw.refs_shared.iter().any(|k| keys.contains(k.as_str()));
+                }
+                if !hit && st.gray_seq > 0 {
+                    let raw = self.read_gray_raw_layer(&p.id, &b, st.gray_seq)?;
+                    hit = raw.refs_shared.iter().any(|k| keys.contains(k.as_str()));
+                }
+                if hit {
+                    out.insert((p.id.clone(), b));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 共享 Auto 级联：重算整分支（active + 活跃灰度），每分支单版本。
     #[allow(clippy::too_many_arguments)]
-    fn cascade_to_branch(
+    fn recompute_branch_after_shared(
         &mut self,
         project: &ProjectId,
         branch: &BranchName,
-        group: &str,
-        key: &str,
-        value: &Value,
         comment: &str,
         request_id: &str,
         now_ms: i64,
+        policy: PublishPolicy,
         events: &mut Vec<PublishEvent>,
+        warnings: &mut Vec<String>,
     ) -> Result<(), Error> {
         let mut st = self
             .get_branch_state(project, branch)?
             .ok_or_else(|| Error::internal("branch state missing"))?;
+        let structure = self
+            .get_structure(project)?
+            .ok_or_else(|| Error::not_found(format!("project {project}")))?;
         let old = if st.active_version == 0 {
             SnapshotMap::new()
         } else {
             self.snapshot_of(project, branch, st.active_version)?
         };
-        let mut new_snap = old.clone();
-        new_snap
-            .entry(group.to_string())
-            .or_default()
-            .insert(key.to_string(), value.clone());
+        let old_raw = if st.active_version == 0 {
+            TemplateLayer::default()
+        } else {
+            self.read_raw_layer(project, branch, st.active_version)?
+        };
+        let (new_snap, new_raw, w) = self.materialize_resolved(
+            &st,
+            &structure,
+            &old,
+            &old_raw,
+            MaterializeSource::Active,
+            policy,
+        )?;
+        warnings.extend(w);
         let diff = compute_diff(&old, &new_snap);
         let vno = st.active_version + 1;
         let mut record = VersionRecord {
@@ -2580,7 +2992,39 @@ impl StateMachine {
             gray: false,
         };
         self.write_version_snapshot(project, branch, vno, &old, &new_snap, &mut record)?;
+        self.save_raw_layer_pending(project, branch, vno, &new_raw)?;
         st.active_version = vno;
+        st.dependencies_dirty = false;
+
+        // 共享 Auto 级联 × 活跃灰度：同一共享更新同步重算灰度快照，避免稳定/灰度分裂
+        if st.gray_seq > 0 {
+            let seq = st.gray_seq;
+            let gray_old = self.gray_snapshot_of(project, branch, seq)?;
+            let gray_old_raw = self.read_gray_raw_layer(project, branch, seq)?;
+            let (gray_new, gray_new_raw, w2) = self.materialize_resolved(
+                &st,
+                &structure,
+                &gray_old,
+                &gray_old_raw,
+                MaterializeSource::Active,
+                policy,
+            )?;
+            warnings.extend(w2);
+            let gray_diff = compute_diff(&gray_old, &gray_new);
+            self.save_pending(&gray_snap_key(project, branch, seq), &gray_new)?;
+            self.save_gray_raw_pending(project, branch, seq, &gray_new_raw)?;
+            events.push(PublishEvent {
+                project: project.clone(),
+                branch: branch.clone(),
+                version: st.active_version,
+                ty: EventType::SharedCascade,
+                structure_version: st.structure_version,
+                comment: comment.to_string(),
+                request_id: request_id.to_string(),
+                changes: gray_diff,
+                gray: true,
+            });
+        }
         self.save_pending(&branch_state_key(project, branch), &st)?;
         events.push(PublishEvent {
             project: project.clone(),
@@ -2603,15 +3047,20 @@ impl StateMachine {
         }
         if self.get_shared(key)?.is_some() {
             let refs = self.shared_usage(key)?;
-            if !refs.is_empty() {
-                let detail = refs
-                    .iter()
-                    .map(|(p, b, g, k)| format!("{}/{}/{}/{}", p.as_str(), b.as_str(), g, k))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+            // BLK-1：模板直接引用（active/gray raw refs_shared）同样阻止删除
+            let tpl_branches = self.affected_branches_for_keys(&[key.to_string()])?;
+            let mut detail_parts: Vec<String> = refs
+                .iter()
+                .map(|(p, b, g, k)| format!("{}/{}/{}/{}", p.as_str(), b.as_str(), g, k))
+                .collect();
+            for (p, b) in &tpl_branches {
+                detail_parts.push(format!("{}*/{}* (template)", p.as_str(), b.as_str()));
+            }
+            if !detail_parts.is_empty() {
                 return Err(Error::conflict(format!(
-                    "shared item {key} 被 {} 处分支配置引用：{detail}；请先移除引用",
-                    refs.len()
+                    "shared item {key} 被 {} 处分支配置引用：{}；请先移除引用",
+                    detail_parts.len(),
+                    detail_parts.join(", ")
                 )));
             }
             self.delete_pending(shared_key(key).as_bytes())?;

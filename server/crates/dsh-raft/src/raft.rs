@@ -221,6 +221,7 @@ pub fn leader_http_addr(raft: &RaftHandle) -> Option<String> {
 pub struct WriteOutcome {
     pub version: u64,
     pub events: Vec<dsh_core::model::PublishEvent>,
+    pub warnings: Vec<String>,
 }
 
 /// 通用写路径（模块 05 写面）：dev-single 直接 apply 状态机；集群模式经 Raft client_write。
@@ -236,20 +237,26 @@ pub async fn write_command(
     match raft {
         None => {
             // perf 方案③：写锁作用域化——apply 后解锁再广播（锁外 send）
-            let (events, version) = {
+            let (events, version, warnings) = {
                 let mut guard = sm
                     .write()
                     .map_err(|e| dsh_core::Error::internal(e.to_string()))?;
                 let events = guard.apply(cmd, now_ms)?;
                 let version = events.first().map(|e| e.version).unwrap_or(0);
-                (events, version)
+                // NB-3：写锁作用域内读取瞬态 warnings 再放锁
+                let warnings = guard.take_last_warnings();
+                (events, version, warnings)
             };
             for e in &events {
                 if let Some(tx) = events_tx {
                     let _ = tx.send(e.clone());
                 }
             }
-            Ok(WriteOutcome { version, events })
+            Ok(WriteOutcome {
+                version,
+                events,
+                warnings,
+            })
         }
         Some(raft) => {
             // 单次尝试；非 leader → 立即返回 ERR_LEADER_REDIRECT（携带 leader_hint），
@@ -263,6 +270,7 @@ pub async fn write_command(
                         return Ok(WriteOutcome {
                             version: ack.version,
                             events: ack.events,
+                            warnings: ack.warnings,
                         });
                     }
                     Err(WriteError::ForwardToLeader { http_addr, .. }) => {

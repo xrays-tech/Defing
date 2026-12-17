@@ -33,6 +33,7 @@ pub struct PublishOutcome {
 #[derive(Debug, Clone)]
 pub struct StructurePublishOutcome {
     pub affected: Vec<(String, u64)>,
+    pub warnings: Vec<String>,
 }
 
 /// 发布编排服务。
@@ -191,23 +192,9 @@ impl PublishService {
             .first()
             .map(|e| e.changes.clone())
             .unwrap_or_default();
-        // G1/D35：Warn 模式下把校验告警暴露给调用方（Block 模式恒空）
+        // G1/D35：Warn 模式下把 apply 产生的校验/模板告警透传（Block 模式恒空）
         let warnings = if self.publish_policy == PublishPolicy::Warn {
-            let sm = self
-                .sm
-                .read()
-                .map_err(|e| dsh_core::Error::internal(e.to_string()))?;
-            let draft = sm
-                .get_branch_state(project, branch)?
-                .map(|st| st.value_draft.clone())
-                .unwrap_or_default();
-            let structure = sm
-                .get_structure(project)?
-                .unwrap_or(dsh_core::model::Structure {
-                    version: 0,
-                    groups: vec![],
-                });
-            dsh_core::validator::validate_publish(&draft, &structure)
+            wr.warnings.clone()
         } else {
             vec![]
         };
@@ -283,7 +270,10 @@ impl PublishService {
             .iter()
             .map(|e| (e.branch.as_str().to_string(), e.version))
             .collect();
-        Ok(StructurePublishOutcome { affected })
+        Ok(StructurePublishOutcome {
+            affected,
+            warnings: wr.warnings,
+        })
     }
 
     // ---------------- 灰度发布（G2 命令的写路径；G3 最小管理面端点使用） ----------------
@@ -298,7 +288,7 @@ impl PublishService {
         comment: &str,
         request_id: &str,
         operator: &str,
-    ) -> Result<Vec<PublishEvent>, Error> {
+    ) -> Result<(Vec<PublishEvent>, Vec<String>), Error> {
         let wr = self
             .write(
                 &Command::GrayPublish {
@@ -314,7 +304,7 @@ impl PublishService {
                 now_ms(),
             )
             .await?;
-        Ok(wr.events)
+        Ok((wr.events, wr.warnings))
     }
 
     /// 灰度转正：灰度内容 → 新 active_version（next=max(active,gray)+1），清灰度。
